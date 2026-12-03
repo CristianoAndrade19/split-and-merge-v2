@@ -167,6 +167,81 @@
     </div>
   </div>
 
+  <!-- Modal: Detecção IA Rosto / Cabeça (MediaPipe Selfie Multiclass) -->
+  <div class="modal-backdrop" id="modalFaceDetect">
+    <div class="modal-box fd-modal-box">
+      <div class="modal-header">
+        <div class="modal-title">🧠 Seleção IA — Rosto &amp; Cabeça (MediaPipe)</div>
+        <button class="btn-close" id="btnCloseFaceDetect" title="Fechar">✕</button>
+      </div>
+
+      <div class="fd-preview-wrap">
+        <canvas id="canvasFaceDetectPreview"></canvas>
+        <div class="fd-status-overlay" id="fdStatusOverlay">
+          <div class="fd-spinner" id="fdSpinner"></div>
+          <span id="fdStatusText">Preparando detecção IA...</span>
+        </div>
+      </div>
+
+      <div class="fd-mode-grid" id="fdModeGrid">
+        <button type="button" class="fd-mode-btn" data-fd-mode="face">
+          <span class="fd-mode-title">😊 Só Rosto</span>
+          <span class="fd-mode-sub">Apenas a face</span>
+        </button>
+        <button type="button" class="fd-mode-btn active" data-fd-mode="face-hair">
+          <span class="fd-mode-title">💇 Rosto + Cabelos</span>
+          <span class="fd-mode-sub">Cabeça completa</span>
+        </button>
+        <button type="button" class="fd-mode-btn" data-fd-mode="head-shoulders">
+          <span class="fd-mode-title">👤 Cabeça + Ombros</span>
+          <span class="fd-mode-sub">Até os ombros</span>
+        </button>
+      </div>
+
+      <div class="fd-controls">
+        <div class="fd-slider-row">
+          <div class="control-row">
+            <span class="control-label">Folga ao redor (px)</span>
+            <span class="control-val" id="valFdMargin">10 px</span>
+          </div>
+          <input type="range" id="rngFdMargin" min="0" max="48" step="1" value="10">
+        </div>
+
+        <div class="fd-slider-row">
+          <div class="control-row">
+            <span class="control-label">Suavizar contorno</span>
+            <span class="control-val" id="valFdSmooth">3 px</span>
+          </div>
+          <input type="range" id="rngFdSmooth" min="0" max="8" step="1" value="3">
+        </div>
+
+        <div class="fd-slider-row" id="fdShoulderRow" style="display:none">
+          <div class="control-row">
+            <span class="control-label">Alcance nos ombros</span>
+            <span class="control-val" id="valFdShoulder">70%</span>
+          </div>
+          <input type="range" id="rngFdShoulder" min="30" max="120" step="5" value="70">
+          <label class="checkbox-row" style="margin-top:4px">
+            <input type="checkbox" id="chkFdCollar" checked>
+            <span>Incluir gola / parte superior da roupa nos ombros</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="fd-summary-line" id="fdSummaryLine">
+        Aguardando análise da imagem...
+      </div>
+
+      <div class="btn-row" style="margin-top:2px">
+        <button class="btn btn-ghost btn-sm" id="btnFdCancel">Cancelar</button>
+        <button class="btn btn-sm" id="btnFdRetry" title="Executar análise novamente">🔄 Reanalisar</button>
+        <button class="btn btn-emerald btn-sm" style="flex:1" id="btnFdApply" disabled>
+          ✨ Aplicar na Etapa 1
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- Modal: Alinhador por Olhos (Calibrador IPD) -->
   <div class="modal-backdrop" id="modalEyeCalibrate">
     <div class="modal-box" style="max-width: 650px;">
@@ -228,6 +303,7 @@
   <script defer src="js/viewport.js"></script>
   <script defer src="js/prompts.js"></script>
   <script defer src="js/storage.js"></script>
+  <script defer src="js/faceSegmenter.js"></script>
   <script defer src="js/app.js"></script>
 </body>
 </html>

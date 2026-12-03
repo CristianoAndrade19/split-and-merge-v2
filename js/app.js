@@ -10,6 +10,7 @@
   const SkinPost = window.SplitMergeSkinPost;
   const Prompts = window.SplitMergePrompts;
   const Storage = window.SplitMergeStorage;
+  const FaceSeg = window.SplitMergeFaceSeg;
   const ViewportClass = window.SplitMergeViewport;
 
   /**
@@ -25,7 +26,7 @@
     { id: 'obsidian-mono', name: 'Preto + Prata', sub: 'Minimalista Puro', accent: '#f4f4f5', accent2: '#a1a1aa', themeColor: '#000000' },
   ];
 
-  const APP_VERSION = 'v3.4';
+  const APP_VERSION = 'v3.5';
   const ACTIVE_PROJECT_KEY = 'sm_active_project_id';
   const RESUME_GUARD_KEY = 'sm_resume_guard';
 
@@ -1656,6 +1657,7 @@
       state.img1 = loaded;
       state.img1DensityInfo = null;
       state.img2DensityResult = null;
+      clearFaceDetectCache();
       releaseStep6PreviewCache();
       setStateCanvas('img1Canvas', Ops.sourceToCanvas(loaded.img));
       if (!state.currentProjectName) {
@@ -2256,6 +2258,9 @@
         syncViewportScene();
         renderStageToolbar();
       });
+      if (state.img1Canvas) {
+        addPill('🧠 IA Rosto/Cabeça', false, openFaceDetectModal);
+      }
       addPill('🔍 Precisão Lupa', state.precisionCut, togglePrecisionCut);
       if (strokeInfo.active || state.prevSelection1) {
         addPill('↩ Desfazer', false, undoCutAction);
@@ -2596,6 +2601,11 @@
             : ''
         }
         <div class="btn-row">
+          <button class="btn btn-sm btn-primary" style="flex:1;font-weight:700" id="btnFaceDetectIA" ${!state.img1Canvas ? 'disabled' : ''} title="Detecção IA (MediaPipe Selfie Multiclass): selecione só rosto, rosto + cabelos ou cabeça até os ombros com folga">
+            🧠 Selecionar Rosto / Cabeça (IA)
+          </button>
+        </div>
+        <div class="btn-row">
           <button class="btn btn-sm" style="flex:1.4;font-weight:700" id="btnAutoSelectFace" title="Auto selecionar caso já possua imagem completa e rosto já isolado (complemento vira corpo)">
             ✨ Auto Selecionar
           </button>
@@ -2649,6 +2659,7 @@
       fileInputImg1.click();
     });
     document.getElementById('sbPasteImg1')?.addEventListener('click', () => triggerClipboardPaste(1));
+    document.getElementById('btnFaceDetectIA')?.addEventListener('click', openFaceDetectModal);
     document.getElementById('btnAutoSelectFace')?.addEventListener('click', openAutoSelectModal);
     document.getElementById('sbFlipRole1')?.addEventListener('click', flipCorpoAndFaceRole);
     document.getElementById('sbClearCut1')?.addEventListener('click', () => {
@@ -4953,6 +4964,376 @@
   }
 
   // ===========================================================================
+  // Modal: Seleção IA Rosto / Cabeça (MediaPipe Selfie Multiclass)
+  // ===========================================================================
+  const modalFaceDetect = /** @type {HTMLElement | null} */ (
+    document.getElementById('modalFaceDetect')
+  );
+
+  const faceDetectState = {
+    open: false,
+    /** @type {'face' | 'face-hair' | 'head-shoulders'} */
+    mode: 'face-hair',
+    marginPx: 10,
+    smoothPx: 3,
+    shoulderPct: 70,
+    includeCollar: true,
+    /** @type {{ categories: Uint8Array, width: number, height: number, labels: string[] } | null} */
+    catData: null,
+    /** @type {HTMLCanvasElement | null} */
+    catForCanvas: null,
+    /** @type {HTMLCanvasElement | null} */
+    previewBgCanvas: null,
+    previewW: 0,
+    previewH: 0,
+    running: false,
+    runToken: 0,
+  };
+
+  function clearFaceDetectCache() {
+    faceDetectState.runToken++;
+    faceDetectState.running = false;
+    faceDetectState.catData = null;
+    faceDetectState.catForCanvas = null;
+    if (faceDetectState.previewBgCanvas) {
+      Ops.releaseCanvas(faceDetectState.previewBgCanvas);
+      faceDetectState.previewBgCanvas = null;
+    }
+    faceDetectState.previewW = 0;
+    faceDetectState.previewH = 0;
+    const prevCanvas = /** @type {HTMLCanvasElement | null} */ (
+      document.getElementById('canvasFaceDetectPreview')
+    );
+    if (prevCanvas) {
+      prevCanvas.width = 1;
+      prevCanvas.height = 1;
+    }
+  }
+
+  function setFaceDetectOverlay(show, text = '', isError = false) {
+    const overlay = document.getElementById('fdStatusOverlay');
+    const txt = document.getElementById('fdStatusText');
+    if (!overlay || !txt) return;
+    txt.textContent = text;
+    overlay.classList.toggle('hidden', !show);
+    overlay.classList.toggle('is-error', isError);
+  }
+
+  function syncFaceDetectControlsUI() {
+    const grid = document.getElementById('fdModeGrid');
+    if (grid) {
+      grid.querySelectorAll('.fd-mode-btn').forEach((btn) => {
+        const m = btn.getAttribute('data-fd-mode');
+        btn.classList.toggle('active', m === faceDetectState.mode);
+      });
+    }
+    const shoulderRow = document.getElementById('fdShoulderRow');
+    if (shoulderRow) {
+      shoulderRow.style.display = faceDetectState.mode === 'head-shoulders' ? '' : 'none';
+    }
+    const rngMargin = /** @type {HTMLInputElement | null} */ (document.getElementById('rngFdMargin'));
+    const valMargin = document.getElementById('valFdMargin');
+    if (rngMargin) rngMargin.value = String(faceDetectState.marginPx);
+    if (valMargin) valMargin.textContent = `${faceDetectState.marginPx} px`;
+
+    const rngSmooth = /** @type {HTMLInputElement | null} */ (document.getElementById('rngFdSmooth'));
+    const valSmooth = document.getElementById('valFdSmooth');
+    if (rngSmooth) rngSmooth.value = String(faceDetectState.smoothPx);
+    if (valSmooth) valSmooth.textContent = `${faceDetectState.smoothPx} px`;
+
+    const rngShoulder = /** @type {HTMLInputElement | null} */ (document.getElementById('rngFdShoulder'));
+    const valShoulder = document.getElementById('valFdShoulder');
+    if (rngShoulder) rngShoulder.value = String(faceDetectState.shoulderPct);
+    if (valShoulder) valShoulder.textContent = `${faceDetectState.shoulderPct}%`;
+
+    const chkCollar = /** @type {HTMLInputElement | null} */ (document.getElementById('chkFdCollar'));
+    if (chkCollar) chkCollar.checked = faceDetectState.includeCollar;
+  }
+
+  function prepareFaceDetectPreviewBg() {
+    if (!state.img1Canvas) return;
+    const src = state.img1Canvas;
+    const maxEdge = 420;
+    const scale = Math.min(1, maxEdge / Math.max(src.width, src.height));
+    const pw = Math.max(16, Math.round(src.width * scale));
+    const ph = Math.max(16, Math.round(src.height * scale));
+
+    if (!faceDetectState.previewBgCanvas) {
+      faceDetectState.previewBgCanvas = document.createElement('canvas');
+    }
+    const bg = faceDetectState.previewBgCanvas;
+    bg.width = pw;
+    bg.height = ph;
+    const bCtx = bg.getContext('2d');
+    if (bCtx) {
+      bCtx.imageSmoothingEnabled = true;
+      bCtx.imageSmoothingQuality = 'high';
+      bCtx.drawImage(src, 0, 0, pw, ph);
+    }
+    faceDetectState.previewW = pw;
+    faceDetectState.previewH = ph;
+
+    const prevCanvas = /** @type {HTMLCanvasElement | null} */ (
+      document.getElementById('canvasFaceDetectPreview')
+    );
+    if (prevCanvas) {
+      prevCanvas.width = pw;
+      prevCanvas.height = ph;
+      const pCtx = prevCanvas.getContext('2d');
+      if (pCtx) pCtx.drawImage(bg, 0, 0);
+    }
+  }
+
+  function updateFaceDetectPreview() {
+    const btnApply = /** @type {HTMLButtonElement | null} */ (document.getElementById('btnFdApply'));
+    const summaryEl = document.getElementById('fdSummaryLine');
+    const prevCanvas = /** @type {HTMLCanvasElement | null} */ (
+      document.getElementById('canvasFaceDetectPreview')
+    );
+    if (
+      !FaceSeg ||
+      !state.img1Canvas ||
+      !faceDetectState.catData ||
+      !faceDetectState.previewBgCanvas ||
+      !prevCanvas
+    ) {
+      if (btnApply) btnApply.disabled = true;
+      return;
+    }
+
+    const scaleRatio = faceDetectState.previewW / Math.max(1, state.img1Canvas.width);
+    const previewMargin = Math.round(faceDetectState.marginPx * scaleRatio);
+    const previewSmooth =
+      faceDetectState.smoothPx > 0 ? Math.max(1, Math.round(faceDetectState.smoothPx * scaleRatio)) : 0;
+
+    const res = FaceSeg.buildHeadRegionMaskFromCategories(
+      faceDetectState.catData,
+      faceDetectState.previewW,
+      faceDetectState.previewH,
+      {
+        mode: faceDetectState.mode,
+        marginPx: previewMargin,
+        smoothPx: previewSmooth,
+        shoulderDepth: faceDetectState.shoulderPct / 100,
+        includeCollar: faceDetectState.includeCollar,
+      }
+    );
+
+    if (!res.hasFace) {
+      const pCtx = prevCanvas.getContext('2d');
+      if (pCtx && faceDetectState.previewBgCanvas) {
+        pCtx.drawImage(faceDetectState.previewBgCanvas, 0, 0);
+      }
+      if (btnApply) btnApply.disabled = true;
+      if (summaryEl) {
+        summaryEl.textContent = 'Nenhum rosto identificado claramente. Tente outro enquadramento ou use o corte manual.';
+      }
+      return;
+    }
+
+    FaceSeg.renderPreviewOverlay(
+      prevCanvas,
+      faceDetectState.previewBgCanvas,
+      res.mask,
+      faceDetectState.previewW,
+      faceDetectState.previewH
+    );
+
+    const pct = ((res.facePixels / Math.max(1, faceDetectState.previewW * faceDetectState.previewH)) * 100).toFixed(1);
+    const modeLabel =
+      faceDetectState.mode === 'face'
+        ? 'Só Rosto'
+        : faceDetectState.mode === 'face-hair'
+        ? 'Rosto + Cabelos'
+        : 'Cabeça até os Ombros';
+
+    if (summaryEl) {
+      summaryEl.textContent = `${modeLabel} • ~${pct}% da imagem selecionada • Folga +${faceDetectState.marginPx} px`;
+    }
+    if (btnApply) btnApply.disabled = false;
+  }
+
+  async function runFaceDetectSegmentation() {
+    if (!FaceSeg || !state.img1Canvas) return;
+    const token = ++faceDetectState.runToken;
+    faceDetectState.running = true;
+
+    const btnApply = /** @type {HTMLButtonElement | null} */ (document.getElementById('btnFdApply'));
+    const summaryEl = document.getElementById('fdSummaryLine');
+    if (btnApply) btnApply.disabled = true;
+    if (summaryEl) summaryEl.textContent = 'Analisando imagem com MediaPipe Selfie Multiclass...';
+    setFaceDetectOverlay(true, 'Preparando detecção IA...', false);
+
+    try {
+      const catData = await FaceSeg.segmentImageCategories(state.img1Canvas, (msg) => {
+        if (token === faceDetectState.runToken && faceDetectState.open) {
+          setFaceDetectOverlay(true, msg, false);
+        }
+      });
+
+      if (token !== faceDetectState.runToken || !faceDetectState.open) return;
+      faceDetectState.running = false;
+      faceDetectState.catData = catData;
+      faceDetectState.catForCanvas = state.img1Canvas;
+      setFaceDetectOverlay(false, '', false);
+      updateFaceDetectPreview();
+    } catch (err) {
+      if (token !== faceDetectState.runToken || !faceDetectState.open) return;
+      faceDetectState.running = false;
+      const errMsg =
+        'Não foi possível executar o MediaPipe. Verifique sua conexão na 1ª utilização e clique em "Reanalisar".';
+      setFaceDetectOverlay(true, errMsg, true);
+      if (summaryEl) {
+        summaryEl.textContent = (err && err.message) ? `Erro: ${err.message}` : errMsg;
+      }
+      if (btnApply) btnApply.disabled = true;
+    }
+  }
+
+  function openFaceDetectModal() {
+    if (!state.img1Canvas) {
+      showToast('Carregue a imagem1 na Etapa 1 primeiro.', true);
+      return;
+    }
+    if (!FaceSeg) {
+      showToast('Módulo de detecção facial indisponível.', true);
+      return;
+    }
+    faceDetectState.open = true;
+    prepareFaceDetectPreviewBg();
+    syncFaceDetectControlsUI();
+    modalFaceDetect?.classList.add('open');
+
+    if (faceDetectState.catData && faceDetectState.catForCanvas === state.img1Canvas) {
+      setFaceDetectOverlay(false, '', false);
+      updateFaceDetectPreview();
+    } else {
+      runFaceDetectSegmentation();
+    }
+  }
+
+  function closeFaceDetectModal() {
+    faceDetectState.open = false;
+    modalFaceDetect?.classList.remove('open');
+    clearFaceDetectCache();
+  }
+
+  function applyFaceDetectMask() {
+    if (!FaceSeg || !state.img1Canvas || !faceDetectState.catData) return;
+    const W = state.img1Canvas.width;
+    const H = state.img1Canvas.height;
+
+    const res = FaceSeg.buildHeadRegionMaskFromCategories(faceDetectState.catData, W, H, {
+      mode: faceDetectState.mode,
+      marginPx: faceDetectState.marginPx,
+      smoothPx: faceDetectState.smoothPx,
+      shoulderDepth: faceDetectState.shoulderPct / 100,
+      includeCollar: faceDetectState.includeCollar,
+    });
+
+    if (!res.hasFace) {
+      showToast('Nenhum rosto encontrado para aplicar.', true);
+      return;
+    }
+
+    if (state.selection1) {
+      state.prevSelection1 = {
+        selection: state.selection1,
+        rawMask: state.rawMask1,
+        faceIsOne: state.faceIsOne1,
+      };
+    }
+
+    state.rawMask1 = res.mask;
+    state.faceIsOne1 = true;
+    state.selection1 = {
+      type: 'auto-face',
+      polygon: [],
+      cutPath: [],
+    };
+    state.step1View = 'split';
+    recomputeStep1Outputs(true);
+
+    const modeName =
+      faceDetectState.mode === 'face'
+        ? 'Só Rosto'
+        : faceDetectState.mode === 'face-hair'
+        ? 'Rosto + Cabelos'
+        : 'Cabeça até os Ombros';
+    const marginUsed = faceDetectState.marginPx;
+
+    closeFaceDetectModal();
+    syncAllUI();
+    scheduleAutoSaveProject(500);
+    showToast(
+      `🧠 ${modeName} (+${marginUsed} px de folga) aplicado! Face: ${res.facePixels.toLocaleString()} px.`
+    );
+  }
+
+  function initFaceDetectModal() {
+    const btnClose = document.getElementById('btnCloseFaceDetect');
+    const btnCancel = document.getElementById('btnFdCancel');
+    const btnRetry = document.getElementById('btnFdRetry');
+    const btnApply = document.getElementById('btnFdApply');
+    const modeGrid = document.getElementById('fdModeGrid');
+    const rngMargin = /** @type {HTMLInputElement | null} */ (document.getElementById('rngFdMargin'));
+    const rngSmooth = /** @type {HTMLInputElement | null} */ (document.getElementById('rngFdSmooth'));
+    const rngShoulder = /** @type {HTMLInputElement | null} */ (document.getElementById('rngFdShoulder'));
+    const chkCollar = /** @type {HTMLInputElement | null} */ (document.getElementById('chkFdCollar'));
+
+    btnClose?.addEventListener('click', closeFaceDetectModal);
+    btnCancel?.addEventListener('click', closeFaceDetectModal);
+    modalFaceDetect?.addEventListener('click', (e) => {
+      if (e.target === modalFaceDetect) closeFaceDetectModal();
+    });
+
+    btnRetry?.addEventListener('click', () => {
+      faceDetectState.catData = null;
+      faceDetectState.catForCanvas = null;
+      runFaceDetectSegmentation();
+    });
+
+    btnApply?.addEventListener('click', applyFaceDetectMask);
+
+    modeGrid?.querySelectorAll('.fd-mode-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.getAttribute('data-fd-mode');
+        if (mode === 'face' || mode === 'face-hair' || mode === 'head-shoulders') {
+          faceDetectState.mode = mode;
+          syncFaceDetectControlsUI();
+          updateFaceDetectPreview();
+        }
+      });
+    });
+
+    rngMargin?.addEventListener('input', () => {
+      faceDetectState.marginPx = Number(rngMargin.value) || 0;
+      const valEl = document.getElementById('valFdMargin');
+      if (valEl) valEl.textContent = `${faceDetectState.marginPx} px`;
+      updateFaceDetectPreview();
+    });
+
+    rngSmooth?.addEventListener('input', () => {
+      faceDetectState.smoothPx = Number(rngSmooth.value) || 0;
+      const valEl = document.getElementById('valFdSmooth');
+      if (valEl) valEl.textContent = `${faceDetectState.smoothPx} px`;
+      updateFaceDetectPreview();
+    });
+
+    rngShoulder?.addEventListener('input', () => {
+      faceDetectState.shoulderPct = Number(rngShoulder.value) || 70;
+      const valEl = document.getElementById('valFdShoulder');
+      if (valEl) valEl.textContent = `${faceDetectState.shoulderPct}%`;
+      updateFaceDetectPreview();
+    });
+
+    chkCollar?.addEventListener('change', () => {
+      faceDetectState.includeCollar = !!chkCollar.checked;
+      updateFaceDetectPreview();
+    });
+  }
+
+  // ===========================================================================
   // Modal: Alinhamento por Olhos (Calibrador IPD)
   // ===========================================================================
   const modalEyeCalibrate = /** @type {HTMLElement | null} */ (
@@ -6049,6 +6430,7 @@
 
   function clearActiveProjectMemory() {
     viewport.cancelActiveStroke();
+    clearFaceDetectCache();
     state.activeStep = 1;
     state.img1 = null;
     state.img1DensityInfo = null;
@@ -6280,6 +6662,7 @@
   initMobileSheet();
   initDataFolderControl();
   initAutoSelectModal();
+  initFaceDetectModal();
   initEyeCalibrateModal();
 
   (async () => {

@@ -8,7 +8,7 @@
  * @typedef {{ x: number, y: number, scale: number, rotation?: number }} LayerTransform
  *
  * @typedef {{
- *   type: 'border-cut' | 'lasso',
+ *   type: 'border-cut' | 'lasso' | 'auto-face',
  *   polygon: Point[],
  *   cutPath: Point[],
  *   pIn?: Point,

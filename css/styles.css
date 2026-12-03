@@ -1208,6 +1208,158 @@ input[type='range'] {
   position: relative;
 }
 
+/* Modal: MediaPipe AI Face / Head Detection */
+.fd-modal-box {
+  max-width: 520px;
+  max-height: 92dvh;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.fd-preview-wrap {
+  position: relative;
+  width: 100%;
+  height: 260px;
+  max-height: 36vh;
+  background: #05070d;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+#canvasFaceDetectPreview {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.fd-status-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(5, 7, 13, 0.82);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 14px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-main);
+  z-index: 2;
+}
+
+.fd-status-overlay.hidden {
+  display: none;
+}
+
+.fd-status-overlay.is-error {
+  color: #fda4af;
+}
+
+.fd-spinner {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2.5px solid rgba(56, 189, 248, 0.25);
+  border-top-color: var(--accent-cyan);
+  animation: fdSpin 0.85s linear infinite;
+}
+
+.fd-status-overlay.is-error .fd-spinner {
+  display: none;
+}
+
+@keyframes fdSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.fd-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.fd-mode-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-main);
+  text-align: left;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.fd-mode-btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--bg-card-hover);
+}
+
+.fd-mode-btn.active {
+  border-color: var(--accent-cyan);
+  background: rgba(56, 189, 248, 0.14);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.22);
+}
+
+.fd-mode-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.fd-mode-btn.active .fd-mode-title {
+  color: var(--accent-cyan);
+}
+
+.fd-mode-sub {
+  font-size: 9.5px;
+  color: var(--text-secondary);
+  line-height: 1.2;
+}
+
+.fd-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+}
+
+.fd-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.fd-slider-row input[type='range'] {
+  width: 100%;
+  touch-action: none;
+  accent-color: var(--accent-cyan);
+}
+
+.fd-summary-line {
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 5px 8px;
+  text-align: center;
+}
+
 .eye-canvas-wrap canvas {
   max-width: 100%;
   max-height: 100%;
@@ -2019,6 +2171,22 @@ input[type='range'] {
 
   .eye-canvas-wrap {
     height: 235px;
+  }
+
+  .fd-preview-wrap {
+    height: 215px;
+  }
+
+  .fd-mode-grid {
+    gap: 5px;
+  }
+
+  .fd-mode-btn {
+    padding: 7px 6px;
+  }
+
+  .fd-mode-title {
+    font-size: 10.5px;
   }
 
   .modal-box {
