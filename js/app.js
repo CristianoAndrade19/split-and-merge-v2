@@ -8,6 +8,7 @@
   const Ops = window.SplitMergeImageOps;
   const Seam = window.SplitMergeSeam;
   const SkinPost = window.SplitMergeSkinPost;
+  const DetailPolish = window.SplitMergeDetailPolish;
   const Prompts = window.SplitMergePrompts;
   const Storage = window.SplitMergeStorage;
   const FaceSeg = window.SplitMergeFaceSeg;
@@ -26,7 +27,7 @@
     { id: 'obsidian-mono', name: 'Preto + Prata', sub: 'Minimalista Puro', accent: '#f4f4f5', accent2: '#a1a1aa', themeColor: '#000000' },
   ];
 
-  const APP_VERSION = 'v3.5';
+  const APP_VERSION = 'v3.8';
   const ACTIVE_PROJECT_KEY = 'sm_active_project_id';
   const RESUME_GUARD_KEY = 'sm_resume_guard';
 
@@ -54,7 +55,7 @@
     activeView: 'studio',
     /** @type {'all' | 'in_progress' | 'completed'} */
     historyFilter: 'all',
-    /** @type {1 | 2 | 3 | 4 | 5 | 6} */
+    /** @type {1 | 2 | 3 | 4 | 5 | 5.5 | 6} */
     activeStep: 1,
     showGuides: true,
     targetDataFolder: '4',
@@ -94,8 +95,9 @@
     bodyCentroid1: { x: 0, y: 0, count: 0 },
     /** @type {'split' | 'body' | 'face'} */
     step1View: 'split',
-    /** @type {'cut' | 'pan'} */
+    /** @type {'cut' | 'pan' | 'brush-add' | 'brush-erase'} */
     step1Tool: 'cut',
+    maskBrushSize: 28,
 
     // --- Step 2: imagem2 (Padding transparente + ajuste manual + isolar face) ---
     /** @type {LoadedImage | null} */
@@ -106,7 +108,7 @@
     /** @type {any} */
     img2DensityResult: null,
     /** @type {LayerTransform} */
-    img2Transform: { x: 0, y: 0, scale: 1, rotation: 0 },
+    img2Transform: { x: 0, y: 0, scale: 1, rotation: 0, flipX: false },
     img2OnionOpacity: 0.35,
     showAnatomicGuides: false,
     flickerActive: false,
@@ -156,7 +158,7 @@
     mergeBodyCentroid: { x: 0, y: 0, count: 0 },
     /** @type {'split' | 'face-imp' | 'body-clean'} */
     step3View: 'split',
-    /** @type {'cut' | 'pan'} */
+    /** @type {'cut' | 'pan' | 'brush-add' | 'brush-erase'} */
     step3Tool: 'cut',
 
     // --- Step 4: IA + (face + bordas imprecisas) = (face + bordas precisas) ---
@@ -193,6 +195,32 @@
     /** @type {'final' | 'compare-raw' | 'compare-merge' | 'compare-img1'} */
     step5View: 'final',
     compareRatio: 0.5,
+
+    // --- Step 5.5: Ajustar Detalhes (Grão, Nitidez, Luz 2D, Cast, Pincel Original) ---
+    /** @type {DetailPolishOptions} */
+    detailPolish: {
+      enabled: true,
+      grainStrength: 0,
+      sharpnessAdjust: 0,
+      relightStrength: 0,
+      relightBias: 0,
+      ambientCastStrength: 0,
+      featherPx: 16,
+    },
+    /** @type {any} */
+    detailMetrics: null,
+    /** @type {HTMLCanvasElement | null} */
+    imgDetailsCanvas: null,
+    /** @type {Uint8Array | null} */
+    restoreOrigMask: null,
+    /** @type {Uint8Array | null} */
+    prevRestoreOrigMask: null,
+    /** @type {'details' | 'compare-pre' | 'compare-img1'} */
+    step55View: 'details',
+    /** @type {'pan' | 'restore-add' | 'restore-erase'} */
+    step55Tool: 'pan',
+    restoreBrushSize: 32,
+    restoreBrushHardness: 0.45,
 
     // --- Step 6: Pós-Processamento — Igualar Tom de Pele (Face × Corpo) ---
     /** @type {SkinPostOptions} */
@@ -254,13 +282,15 @@
     3: false,
     4: false,
     5: false,
+    5.5: false,
     6: false,
     step3RebuildBase: true,
   };
 
   function markDirtyFrom(startStep, rebuildMergeBase = true) {
-    for (let s = startStep; s <= 6; s++) {
-      dirtySteps[s] = true;
+    const order = [2, 3, 4, 5, 5.5, 6];
+    for (const s of order) {
+      if (s >= startStep) dirtySteps[s] = true;
     }
     if (startStep <= 3 && rebuildMergeBase) {
       dirtySteps.step3RebuildBase = true;
@@ -508,6 +538,7 @@
     let downTime = 0;
     let wasActiveOnDown = false;
     let activePointerId = -1;
+    let lastPointerRelease = 0;
 
     el.addEventListener('pointerdown', (e) => {
       if (el instanceof HTMLButtonElement && el.disabled) return;
@@ -526,7 +557,8 @@
     const release = (e) => {
       if (activePointerId !== e.pointerId) return;
       activePointerId = -1;
-      const heldMs = performance.now() - downTime;
+      lastPointerRelease = performance.now();
+      const heldMs = lastPointerRelease - downTime;
       if (heldMs >= 220) {
         // Hold-to-peek: restore on release
         state.flickerActive = false;
@@ -541,6 +573,16 @@
 
     el.addEventListener('pointerup', release);
     el.addEventListener('pointercancel', release);
+
+    // Keyboard / assistive click fallback when not already handled by pointerdown/up
+    el.addEventListener('click', () => {
+      if (el instanceof HTMLButtonElement && el.disabled) return;
+      if (performance.now() - lastPointerRelease < 400) return;
+      state.flickerActive = !state.flickerActive;
+      el.classList.toggle('flicker-active', state.flickerActive);
+      syncViewportScene();
+      if (syncToolbar) renderStageToolbar();
+    });
   }
 
   let autoModalState = {
@@ -555,6 +597,9 @@
     onRegionClick: handleViewportRegionClick,
     onTransformChange: handleViewportTransformChange,
     onEmptyClick: handleEmptyCanvasClick,
+    onBrushStart: handleViewportBrushStart,
+    onBrushMove: handleViewportBrushMove,
+    onBrushEnd: handleViewportBrushEnd,
     onStrokeStateChange: () => {
       if (state.activeStep === 1 || state.activeStep === 3) {
         renderStageToolbar();
@@ -682,6 +727,7 @@
       dropCanvas('facePrecisaCanvas');
       dropCanvas('imgFinalUnblendedCanvas');
       dropCanvas('imgFinalCanvas');
+      dropCanvas('imgDetailsCanvas');
       dropCanvas('imgPostCanvas');
       dropCanvas('skinMaskPreviewCanvas');
       state.edtFace1OutSq = null;
@@ -697,6 +743,7 @@
       dropCanvas('facePrecisaCanvas');
       dropCanvas('imgFinalUnblendedCanvas');
       dropCanvas('imgFinalCanvas');
+      dropCanvas('imgDetailsCanvas');
       dropCanvas('imgPostCanvas');
       dropCanvas('skinMaskPreviewCanvas');
       state.edtMergeInsideSq = null;
@@ -711,6 +758,7 @@
       }
       dropCanvas('imgFinalUnblendedCanvas');
       dropCanvas('imgFinalCanvas');
+      dropCanvas('imgDetailsCanvas');
       dropCanvas('imgPostCanvas');
       dropCanvas('skinMaskPreviewCanvas');
       state.edtFace1OutSq = null;
@@ -728,9 +776,28 @@
       dropCanvas('faceImprecisaCanvas');
       dropCanvas('mergeOverlayCanvas');
       dropCanvas('refinedAlignedCanvas');
+      dropCanvas('imgDetailsCanvas');
       dropCanvas('imgPostCanvas');
       dropCanvas('skinMaskPreviewCanvas');
       state.edtFace1OutSq = null;
+      state.edtCustomOutSq = null;
+      state.edtCustomInSq = null;
+    } else if (targetStep === 5.5) {
+      dropCanvas('face1Canvas');
+      dropCanvas('corpo1Canvas');
+      dropCanvas('mask1OverlayCanvas');
+      dropCanvas('img2AlignedCanvas');
+      dropCanvas('face2Canvas');
+      dropCanvas('imgMergeCanvas');
+      dropCanvas('faceImprecisaCanvas');
+      dropCanvas('mergeOverlayCanvas');
+      dropCanvas('refinedAlignedCanvas');
+      dropCanvas('facePrecisaCanvas');
+      dropCanvas('corpoSemBordasCanvas');
+      dropCanvas('imgPostCanvas');
+      dropCanvas('skinMaskPreviewCanvas');
+      state.edtFace1OutSq = null;
+      state.edtFace1InSq = null;
       state.edtCustomOutSq = null;
       state.edtCustomInSq = null;
     } else if (targetStep === 6) {
@@ -745,6 +812,9 @@
       dropCanvas('mergeOverlayCanvas');
       dropCanvas('refinedAlignedCanvas');
       dropCanvas('facePrecisaCanvas');
+      if (state.imgDetailsCanvas) {
+        dropCanvas('imgFinalCanvas');
+      }
       state.edtFace1OutSq = null;
       state.edtFace1InSq = null;
       state.edtCustomOutSq = null;
@@ -849,10 +919,19 @@
       }
     }
 
+    if (targetStep >= 5.5) {
+      const needStep55 =
+        dirtySteps[5.5] || (!!state.imgFinalCanvas && !state.imgDetailsCanvas);
+      if (needStep55) {
+        recomputeStep55Outputs(dirtySteps[5.5]);
+      }
+    }
+
     if (targetStep >= 6) {
+      const step6Src = state.imgDetailsCanvas || state.imgFinalCanvas;
       const needStep6 =
         dirtySteps[6] ||
-        (!!state.imgFinalCanvas &&
+        (!!step6Src &&
           (!state.imgPostCanvas ||
             (state.step6View === 'skin-mask' && !state.skinMaskPreviewCanvas)));
       if (needStep6) {
@@ -1176,18 +1255,19 @@
    * Builds or reuses a cached ~420px preview dataset for silky 60fps Step 6 slider drags.
    */
   function ensureStep6PreviewCache() {
-    if (!state.imgFinalCanvas || !state.img1Canvas || !state.mergeFaceMask) return null;
+    const step6Src = state.imgDetailsCanvas || state.imgFinalCanvas;
+    if (!step6Src || !state.img1Canvas || !state.mergeFaceMask) return null;
     if (
       _step6PreviewCache &&
-      _step6PreviewCache.sourceFinalCanvas === state.imgFinalCanvas &&
+      _step6PreviewCache.sourceFinalCanvas === step6Src &&
       _step6PreviewCache.mergeFaceMaskRef === state.mergeFaceMask
     ) {
       return _step6PreviewCache;
     }
     releaseStep6PreviewCache();
 
-    const W = state.imgFinalCanvas.width;
-    const H = state.imgFinalCanvas.height;
+    const W = step6Src.width;
+    const H = step6Src.height;
     const maxDim = Math.max(W, H);
     const scale = maxDim <= 460 ? 1 : 420 / maxDim;
     const pw = Math.max(16, Math.round(W * scale));
@@ -1219,14 +1299,14 @@
       return out;
     };
 
-    const finalSmall = makeSmall(state.imgFinalCanvas);
+    const finalSmall = makeSmall(step6Src);
     const img1Small = makeSmall(state.img1Canvas);
     const mergeMaskSmall = /** @type {Uint8Array} */ (downsampleMaskNearest(state.mergeFaceMask));
     const origMaskSmall = downsampleMaskNearest(state.faceMask1);
     const edtSmall = Geo.computeEDT2DSq(mergeMaskSmall, 0, pw, ph);
 
     _step6PreviewCache = {
-      sourceFinalCanvas: state.imgFinalCanvas,
+      sourceFinalCanvas: step6Src,
       mergeFaceMaskRef: state.mergeFaceMask,
       scale,
       pw,
@@ -1290,7 +1370,7 @@
       !state.mergeFaceMask ||
       !state.img1Canvas
     ) {
-      if (markDownstream) markDirtyFrom(6);
+      if (markDownstream) markDirtyFrom(5.5);
       return;
     }
 
@@ -1305,7 +1385,7 @@
       );
       setStateCanvas('imgFinalUnblendedCanvas', unblended);
       setStateCanvas('imgFinalCanvas', unblended);
-      if (markDownstream) markDirtyFrom(6);
+      if (markDownstream) markDirtyFrom(5.5);
       return;
     }
 
@@ -1343,11 +1423,60 @@
       })
     );
 
+    state.detailMetrics = null;
+    if (markDownstream) markDirtyFrom(5.5);
+  }
+
+  /**
+   * Recomputes Step 5.5 ("Ajustar Detalhes"): Grain, Sharpness, 2D Relighting, Ambient Cast & Restore Brush.
+   */
+  function recomputeStep55Outputs(markDownstream = true, refreshMetrics = false) {
+    dirtySteps[5.5] = false;
+    releaseStep6PreviewCache();
+    setStateCanvas('imgDetailsCanvas', null);
+
+    if (!state.imgFinalCanvas || !state.img1Canvas || !state.mergeFaceMask) {
+      state.detailMetrics = null;
+      if (markDownstream) markDirtyFrom(6);
+      return;
+    }
+
+    if (!state.edtMergeInsideSq) {
+      state.edtMergeInsideSq = Geo.computeEDT2DSq(
+        state.mergeFaceMask,
+        0,
+        state.img1Canvas.width,
+        state.img1Canvas.height
+      );
+    }
+
+    if (refreshMetrics || !state.detailMetrics) {
+      state.detailMetrics = DetailPolish.analyzeDetailMetrics(
+        state.imgFinalCanvas,
+        state.img1Canvas,
+        state.mergeFaceMask,
+        state.edtMergeInsideSq
+      );
+    }
+
+    const res = DetailPolish.applyDetailPolish({
+      inputFinalCanvas: state.imgFinalCanvas,
+      origImg1Canvas: state.img1Canvas,
+      mergeFaceMask: state.mergeFaceMask,
+      edtToOutsideSq: state.edtMergeInsideSq,
+      mergeBox: state.mergeFaceBox,
+      restoreOrigMask: state.restoreOrigMask,
+      options: state.detailPolish,
+      metrics: state.detailMetrics,
+    });
+
+    setStateCanvas('imgDetailsCanvas', res.canvas);
+    state.detailMetrics = res.metrics;
     if (markDownstream) markDirtyFrom(6);
   }
 
   /**
-   * Recomputes Stage 6 Post-Processing Skin Color Matching after imagemFinal.
+   * Recomputes Stage 6 Post-Processing Skin Color Matching after Step 5 / 5.5.
    */
   function recomputeStep6Outputs() {
     dirtySteps[6] = false;
@@ -1358,7 +1487,8 @@
     setStateCanvas('imgPostCanvas', null);
     setStateCanvas('skinMaskPreviewCanvas', null);
 
-    if (!state.imgFinalCanvas || !state.img1Canvas || !state.mergeFaceMask) {
+    const step6Src = state.imgDetailsCanvas || state.imgFinalCanvas;
+    if (!step6Src || !state.img1Canvas || !state.mergeFaceMask) {
       state.skinDiagnostics = null;
       return;
     }
@@ -1373,7 +1503,7 @@
     }
 
     const res = SkinPost.applySkinPostProcess({
-      inputFinalCanvas: state.imgFinalCanvas,
+      inputFinalCanvas: step6Src,
       origImg1Canvas: state.img1Canvas,
       mergeFaceMask: state.mergeFaceMask,
       origFaceMask1: state.faceMask1,
@@ -1480,6 +1610,218 @@
     }
   }
 
+  let _brushDirty = false;
+  let _brushPatchRaf = 0;
+
+  /**
+   * Fast localized ROI update of mask overlay canvas during brush painting (~0.5ms per stroke move).
+   * @param {HTMLCanvasElement | null} ovCanvas
+   * @param {Uint8Array | null} rawMask
+   * @param {boolean} faceIsOne
+   * @param {{ minX: number, minY: number, maxX: number, maxY: number }} dirtyBox
+   * @param {number} W
+   * @param {number} H
+   * @param {string} faceRgb
+   */
+  function patchOverlayRegion(ovCanvas, rawMask, faceIsOne, dirtyBox, W, H, faceRgb) {
+    if (!ovCanvas || !rawMask || dirtyBox.maxX < dirtyBox.minX) return;
+    const ctx = ovCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return;
+    const x0 = Math.max(0, dirtyBox.minX - 2);
+    const y0 = Math.max(0, dirtyBox.minY - 2);
+    const x1 = Math.min(W - 1, dirtyBox.maxX + 2);
+    const y1 = Math.min(H - 1, dirtyBox.maxY + 2);
+    const pw = x1 - x0 + 1;
+    const ph = y1 - y0 + 1;
+    const imgData = ctx.createImageData(pw, ph);
+    const d = imgData.data;
+    const [fr, fg, fb] = faceRgb === 'purple' ? [167, 139, 250] : [56, 189, 248];
+    const [br, bg, bb] = faceRgb === 'purple' ? [16, 185, 129] : [245, 158, 11];
+    const want = faceIsOne ? 1 : 0;
+
+    for (let ly = 0; ly < ph; ly++) {
+      const gy = y0 + ly;
+      const gRow = gy * W;
+      const dRow = ly * pw;
+      for (let lx = 0; lx < pw; lx++) {
+        const gx = x0 + lx;
+        const idx = gRow + gx;
+        const isFace = rawMask[idx] === want;
+        const p = (dRow + lx) * 4;
+        const isEdge =
+          (gx > 0 && (rawMask[idx - 1] === want) !== isFace) ||
+          (gx + 1 < W && (rawMask[idx + 1] === want) !== isFace) ||
+          (gy > 0 && (rawMask[idx - W] === want) !== isFace) ||
+          (gy + 1 < H && (rawMask[idx + W] === want) !== isFace);
+        if (isEdge) {
+          d[p] = 255;
+          d[p + 1] = 255;
+          d[p + 2] = 255;
+          d[p + 3] = 235;
+        } else if (isFace) {
+          d[p] = fr;
+          d[p + 1] = fg;
+          d[p + 2] = fb;
+          d[p + 3] = 72;
+        } else {
+          d[p] = br;
+          d[p + 1] = bg;
+          d[p + 2] = bb;
+          d[p + 3] = 36;
+        }
+      }
+    }
+    ctx.putImageData(imgData, x0, y0);
+  }
+
+  function handleViewportBrushStart() {
+    if (!state.img1Canvas || !DetailPolish) return;
+    const W = state.img1Canvas.width;
+    const H = state.img1Canvas.height;
+    _brushDirty = false;
+
+    if (state.activeStep === 1 && (state.step1Tool === 'brush-add' || state.step1Tool === 'brush-erase')) {
+      if (!state.rawMask1) {
+        state.rawMask1 = new Uint8Array(W * H);
+        state.faceIsOne1 = true;
+        state.selection1 = { type: 'auto-face', polygon: [], cutPath: [] };
+      } else {
+        state.prevSelection1 = {
+          selection: state.selection1,
+          rawMask: new Uint8Array(state.rawMask1),
+          faceIsOne: state.faceIsOne1,
+        };
+      }
+      if (!state.mask1OverlayCanvas) {
+        setStateCanvas('mask1OverlayCanvas', Ops.createCanvas(W, H));
+      }
+    } else if (
+      state.activeStep === 3 &&
+      state.mergeRegionMode === 'custom' &&
+      (state.step3Tool === 'brush-add' || state.step3Tool === 'brush-erase')
+    ) {
+      if (!state.customRawMask2) {
+        state.customRawMask2 = state.faceMask1 ? new Uint8Array(state.faceMask1) : new Uint8Array(W * H);
+        state.customFaceIsOne2 = true;
+        state.customSelection2 = { type: 'auto-face', polygon: [], cutPath: [] };
+      } else {
+        state.prevCustomSelection2 = {
+          selection: state.customSelection2,
+          rawMask: new Uint8Array(state.customRawMask2),
+          faceIsOne: state.customFaceIsOne2,
+        };
+      }
+      if (!state.mergeOverlayCanvas) {
+        setStateCanvas('mergeOverlayCanvas', Ops.createCanvas(W, H));
+      }
+    } else if (
+      state.activeStep === 5.5 &&
+      (state.step55Tool === 'restore-add' || state.step55Tool === 'restore-erase')
+    ) {
+      if (!state.restoreOrigMask || state.restoreOrigMask.length !== W * H) {
+        state.restoreOrigMask = new Uint8Array(W * H);
+      }
+      state.prevRestoreOrigMask = new Uint8Array(state.restoreOrigMask);
+    }
+  }
+
+  function handleViewportBrushMove(p0, p1) {
+    if (!state.img1Canvas || !DetailPolish) return;
+    const W = state.img1Canvas.width;
+    const H = state.img1Canvas.height;
+
+    if (state.activeStep === 1 && state.rawMask1 && (state.step1Tool === 'brush-add' || state.step1Tool === 'brush-erase')) {
+      const addFace = state.step1Tool === 'brush-add';
+      const val01 = addFace ? (state.faceIsOne1 ? 1 : 0) : state.faceIsOne1 ? 0 : 1;
+      const box = DetailPolish.paintBinaryMaskStroke(
+        state.rawMask1,
+        W,
+        H,
+        p0,
+        p1,
+        state.maskBrushSize,
+        /** @type {0 | 1} */ (val01)
+      );
+      patchOverlayRegion(state.mask1OverlayCanvas, state.rawMask1, state.faceIsOne1, box, W, H, 'cyan');
+      state.selection1 = { type: 'auto-face', polygon: [], cutPath: [] };
+      _brushDirty = true;
+      viewport.requestRender();
+    } else if (
+      state.activeStep === 3 &&
+      state.mergeRegionMode === 'custom' &&
+      state.customRawMask2 &&
+      (state.step3Tool === 'brush-add' || state.step3Tool === 'brush-erase')
+    ) {
+      const addFace = state.step3Tool === 'brush-add';
+      const val01 = addFace ? (state.customFaceIsOne2 ? 1 : 0) : state.customFaceIsOne2 ? 0 : 1;
+      const box = DetailPolish.paintBinaryMaskStroke(
+        state.customRawMask2,
+        W,
+        H,
+        p0,
+        p1,
+        state.maskBrushSize,
+        /** @type {0 | 1} */ (val01)
+      );
+      patchOverlayRegion(state.mergeOverlayCanvas, state.customRawMask2, state.customFaceIsOne2, box, W, H, 'purple');
+      state.customSelection2 = { type: 'auto-face', polygon: [], cutPath: [] };
+      _brushDirty = true;
+      viewport.requestRender();
+    } else if (
+      state.activeStep === 5.5 &&
+      state.restoreOrigMask &&
+      (state.step55Tool === 'restore-add' || state.step55Tool === 'restore-erase')
+    ) {
+      DetailPolish.paintSoftBrushStroke(
+        state.restoreOrigMask,
+        W,
+        H,
+        p0,
+        p1,
+        state.restoreBrushSize,
+        state.restoreBrushHardness,
+        state.step55Tool === 'restore-erase'
+      );
+      _brushDirty = true;
+      if (!_brushPatchRaf) {
+        _brushPatchRaf = requestAnimationFrame(() => {
+          _brushPatchRaf = 0;
+          recomputeStep55Outputs(true, false);
+          syncViewportScene();
+        });
+      }
+    }
+  }
+
+  function handleViewportBrushEnd() {
+    if (!_brushDirty) return;
+    _brushDirty = false;
+    if (!state.img1Canvas) return;
+    const W = state.img1Canvas.width;
+    const H = state.img1Canvas.height;
+
+    if (state.activeStep === 1 && state.rawMask1) {
+      recomputeStep1Outputs(true);
+      syncAllUI();
+      scheduleAutoSaveProject(500);
+    } else if (state.activeStep === 3 && state.customRawMask2) {
+      const normCustom = new Uint8Array(W * H);
+      const want = state.customFaceIsOne2 ? 1 : 0;
+      for (let i = 0; i < normCustom.length; i++) {
+        normCustom[i] = state.customRawMask2[i] === want ? 1 : 0;
+      }
+      state.edtCustomOutSq = Geo.computeEDT2DSq(normCustom, 1, W, H);
+      state.edtCustomInSq = Geo.computeEDT2DSq(normCustom, 0, W, H);
+      recomputeStep3Outputs(false);
+      syncAllUI();
+      scheduleAutoSaveProject(500);
+    } else if (state.activeStep === 5.5) {
+      recomputeStep55Outputs(true, false);
+      syncAllUI();
+      scheduleAutoSaveProject(500);
+    }
+  }
+
   function undoCutAction() {
     if (viewport.undoStrokeSegment()) {
       renderStageToolbar();
@@ -1501,10 +1843,25 @@
       state.customSelection2 = snap.selection;
       state.customRawMask2 = snap.rawMask;
       state.customFaceIsOne2 = snap.faceIsOne;
+      if (state.customRawMask2 && state.img1Canvas) {
+        const W = state.img1Canvas.width;
+        const H = state.img1Canvas.height;
+        const normC = new Uint8Array(W * H);
+        const want = state.customFaceIsOne2 ? 1 : 0;
+        for (let i = 0; i < normC.length; i++) normC[i] = state.customRawMask2[i] === want ? 1 : 0;
+        state.edtCustomOutSq = Geo.computeEDT2DSq(normC, 1, W, H);
+        state.edtCustomInSq = Geo.computeEDT2DSq(normC, 0, W, H);
+      }
       recomputeStep3Outputs(false);
       syncAllUI();
       scheduleAutoSaveProject();
       showToast('Corte anterior restaurado.');
+    } else if (state.activeStep === 5.5 && state.prevRestoreOrigMask) {
+      state.restoreOrigMask = state.prevRestoreOrigMask;
+      state.prevRestoreOrigMask = null;
+      recomputeStep55Outputs(true, false);
+      syncAllUI();
+      showToast('Pincelada anterior desfeita.');
     } else {
       showToast('Nada para desfazer no momento.');
     }
@@ -1578,6 +1935,7 @@
         y: Math.round(ty * 10) / 10,
         scale,
         rotation: rot,
+        flipX: !!state.img2Transform.flipX,
       };
       updateSidebarLiveValues();
       const apply2 = () => {
@@ -1606,6 +1964,20 @@
         scheduleAutoSaveProject();
       }
     }
+  }
+
+  function toggleImg2FlipX() {
+    if (!state.img2) return;
+    state.img2Transform.flipX = !state.img2Transform.flipX;
+    state.step2View = 'align';
+    recomputeStep2Outputs();
+    syncAllUI();
+    scheduleAutoSaveProject(500);
+    showToast(
+      state.img2Transform.flipX
+        ? '⇆ Imagem 2 espelhada horizontalmente (Flip X).'
+        : 'Espelhamento horizontal removido.'
+    );
   }
 
   function flipCorpoAndFaceRole() {
@@ -1658,6 +2030,8 @@
       state.img1DensityInfo = null;
       state.img2DensityResult = null;
       clearFaceDetectCache();
+      clearPropMatchCache();
+      clearLm3dCache();
       releaseStep6PreviewCache();
       setStateCanvas('img1Canvas', Ops.sourceToCanvas(loaded.img));
       if (!state.currentProjectName) {
@@ -1690,7 +2064,9 @@
         return;
       }
       state.img2 = loaded;
-      state.img2Transform = { x: 0, y: 0, scale: 1, rotation: 0 };
+      state.img2Transform = { x: 0, y: 0, scale: 1, rotation: 0, flipX: false };
+      clearPropMatchCache();
+      clearLm3dCache();
       state.step2View = 'align';
       recomputeStep2Outputs();
       state.activeStep = 2;
@@ -1875,7 +2251,16 @@
     }
 
     if (state.activeStep === 1) {
-      viewport.mode = state.step1Tool === 'pan' ? 'pan' : 'cut';
+      const isBrush = state.step1Tool === 'brush-add' || state.step1Tool === 'brush-erase';
+      if (isBrush) {
+        viewport.mode = 'brush';
+        viewport.setBrushOptions({
+          radiusPx: state.maskBrushSize,
+          color: state.step1Tool === 'brush-add' ? '#22d3ee' : '#f59e0b',
+        });
+      } else {
+        viewport.mode = state.step1Tool === 'pan' ? 'pan' : 'cut';
+      }
       if (state.step1View === 'body' && state.corpo1Canvas) {
         rs.primaryCanvas = state.corpo1Canvas;
       } else if (state.step1View === 'face' && state.face1Canvas) {
@@ -1903,7 +2288,9 @@
           });
         }
       }
-      stageHintText.textContent = state.precisionCut
+      stageHintText.textContent = isBrush
+        ? 'Modo Pincel de Máscara: pinte para adicionar à Face (+ ciano) ou devolver ao Corpo (− âmbar). Use 2 dedos para zoom.'
+        : state.precisionCut
         ? 'Modo Alta Precisão: deslize devagar com lupa; pode soltar o dedo, dar zoom com 2 dedos e continuar de onde parou.'
         : 'Etapa 1: Segure o mouse/dedo para cortar tocando 2 bordas (pode vir de fora da imagem) ou fechar um laço.';
     } else if (state.activeStep === 2) {
@@ -1964,8 +2351,17 @@
         rs.emptyHintTitle = 'Conclua o corte na imagem1 e importe a imagem2';
         rs.emptyHintSub = 'A imagemMerge unirá automaticamente o Corpo (imagem1) + Face (imagem2)';
       } else {
-        viewport.mode =
-          state.mergeRegionMode === 'custom' && state.step3Tool === 'cut' ? 'cut' : 'pan';
+        const isBrush3 = state.step3Tool === 'brush-add' || state.step3Tool === 'brush-erase';
+        if (state.mergeRegionMode === 'custom' && isBrush3) {
+          viewport.mode = 'brush';
+          viewport.setBrushOptions({
+            radiusPx: state.maskBrushSize,
+            color: state.step3Tool === 'brush-add' ? '#a78bfa' : '#10b981',
+          });
+        } else {
+          viewport.mode =
+            state.mergeRegionMode === 'custom' && state.step3Tool === 'cut' ? 'cut' : 'pan';
+        }
 
         if (state.step3View === 'face-imp' && state.faceImprecisaCanvas) {
           rs.primaryCanvas = state.faceImprecisaCanvas;
@@ -2042,6 +2438,10 @@
         rs.primaryCanvas = state.imgMergeCanvas || null;
         rs.emptyHintTitle = 'Importe (face + bordas precisas) na Etapa 4 para gerar a imagemFinal';
         rs.emptyHintSub = '(face + bordas precisas) + (corpo sem bordas imprecisas) = imagemFinal';
+      } else if (state.flickerActive && state.img1Canvas) {
+        viewport.mode = 'pan';
+        rs.primaryCanvas = state.img1Canvas;
+        rs.badges.push({ x: W * 0.5, y: 28, text: '👁️ ORIGINAL (imagem1)', color: '#f59e0b' });
       } else if (state.step5View === 'compare-raw' && state.imgFinalUnblendedCanvas) {
         viewport.mode = 'compare';
         rs.primaryCanvas = state.imgFinalCanvas;
@@ -2068,7 +2468,49 @@
         rs.primaryCanvas = state.imgFinalCanvas;
       }
       stageHintText.textContent =
-        'Etapa 5: Escolha a técnica de merge/pele à direita ou avance para a Etapa 6 (Pós-Processamento de Pele).';
+        'Etapa 5: Escolha a técnica de merge à direita ou avance para a Etapa 5.5 (Ajustar Detalhes) • Segure F para piscar A/B.';
+    } else if (state.activeStep === 5.5) {
+      const detailsCanvas = state.imgDetailsCanvas || state.imgFinalCanvas;
+      const isRestoreBrush =
+        state.step55Tool === 'restore-add' || state.step55Tool === 'restore-erase';
+      if (!detailsCanvas || !state.imgFinalCanvas) {
+        viewport.mode = 'view';
+        rs.primaryCanvas = state.imgMergeCanvas || null;
+        rs.emptyHintTitle = 'Conclua a Etapa 5 (imagemFinal) para ajustar detalhes';
+        rs.emptyHintSub =
+          'Grão ISO, nitidez de lente, direção da luz 2D, color cast e pincel Restaurar Original';
+      } else if (state.flickerActive && state.img1Canvas) {
+        viewport.mode = isRestoreBrush ? 'brush' : 'pan';
+        rs.primaryCanvas = state.img1Canvas;
+        rs.badges.push({ x: W * 0.5, y: 28, text: '👁️ ORIGINAL (imagem1)', color: '#f59e0b' });
+      } else if (isRestoreBrush) {
+        viewport.mode = 'brush';
+        viewport.setBrushOptions({
+          radiusPx: state.restoreBrushSize,
+          color: state.step55Tool === 'restore-add' ? '#10b981' : '#f59e0b',
+        });
+        rs.primaryCanvas = detailsCanvas;
+      } else if (state.step55View === 'compare-pre') {
+        viewport.mode = 'compare';
+        rs.primaryCanvas = detailsCanvas;
+        rs.compareBeforeCanvas = state.imgFinalCanvas;
+        rs.compareLabelBefore = 'Antes: imagemFinal (Pré-Detalhes)';
+        rs.compareLabelAfter = 'Depois: Detalhes Casados';
+        rs.compareRatio = state.compareRatio;
+      } else if (state.step55View === 'compare-img1' && state.img1Canvas) {
+        viewport.mode = 'compare';
+        rs.primaryCanvas = detailsCanvas;
+        rs.compareBeforeCanvas = state.img1Canvas;
+        rs.compareLabelBefore = 'Antes: imagem1 (Original)';
+        rs.compareLabelAfter = 'Depois: Ajustar Detalhes';
+        rs.compareRatio = state.compareRatio;
+      } else {
+        viewport.mode = 'pan';
+        rs.primaryCanvas = detailsCanvas;
+      }
+      stageHintText.textContent = isRestoreBrush
+        ? 'Pincel Restaurar Original: pinte sobre a imagem para revelar fios/acessórios da imagem1 (ou apague para reverter). Segure F para piscar A/B.'
+        : 'Etapa 5.5 (Ajustar Detalhes): Case grão ISO, nitidez, direção da luz e matiz ambiente, ou use o pincel Restaurar Original.';
     } else if (state.activeStep === 6) {
       const isSampling =
         state.step6Tool === 'sample-face' || state.step6Tool === 'sample-body';
@@ -2100,18 +2542,23 @@
         _step6DraggingPreview && state._step6PreviewMaskCanvas
           ? state._step6PreviewMaskCanvas
           : state.skinMaskPreviewCanvas;
+      const prePostCanvas = state.imgDetailsCanvas || state.imgFinalCanvas;
 
-      if (!postCanvas || !state.imgFinalCanvas) {
+      if (!postCanvas || !prePostCanvas) {
         viewport.mode = 'view';
         rs.primaryCanvas = state.imgMergeCanvas || null;
-        rs.emptyHintTitle = 'Conclua até a imagemFinal (Etapa 5) para igualar o tom de pele';
+        rs.emptyHintTitle = 'Conclua até a Etapa 5 / 5.5 para igualar o tom de pele';
         rs.emptyHintSub =
           'O pós-processamento analisa e iguala cientificamente a pele da Face × Corpo';
+      } else if (state.flickerActive && state.img1Canvas) {
+        viewport.mode = 'pan';
+        rs.primaryCanvas = state.img1Canvas;
+        rs.badges.push({ x: W * 0.5, y: 28, text: '👁️ ORIGINAL (imagem1)', color: '#f59e0b' });
       } else if (state.step6View === 'compare-pre' && !isSampling) {
         viewport.mode = 'compare';
         rs.primaryCanvas = postCanvas;
-        rs.compareBeforeCanvas = state.imgFinalCanvas;
-        rs.compareLabelBefore = 'Antes: imagemFinal (Pré-Pós)';
+        rs.compareBeforeCanvas = prePostCanvas;
+        rs.compareLabelBefore = 'Antes: Pré-Pós';
         rs.compareLabelAfter = 'Depois: Tom de Pele Igualado';
         rs.compareRatio = state.compareRatio;
       } else if (
@@ -2168,13 +2615,14 @@
   // ===========================================================================
 
   function renderStepper() {
-    /** @type {{ id: 1 | 2 | 3 | 4 | 5 | 6, num: string, label: string, done: boolean }[]} */
+    /** @type {{ id: 1 | 2 | 3 | 4 | 5 | 5.5 | 6, num: string, label: string, done: boolean }[]} */
     const steps = [
       { id: 1, num: '1', label: 'img1 • Corpo', done: !!(state.img1 && state.faceMask1) },
       { id: 2, num: '2', label: 'img2 • Face', done: !!(state.img2 && state.faceMask1) },
       { id: 3, num: '3', label: 'Merge • Bordas', done: !!(state.img2 && state.faceMask1) },
       { id: 4, num: '4', label: 'IA • Precisa', done: !!(state.imgRefined && state.mergeFaceMask) },
       { id: 5, num: '5', label: 'imgFinal', done: !!(state.imgFinalCanvas || (state.imgRefined && state.mergeFaceMask)) },
+      { id: 5.5, num: '5.5', label: 'Detalhes', done: !!(state.imgDetailsCanvas || (state.imgRefined && state.mergeFaceMask)) },
       { id: 6, num: '6', label: 'Pós • Pele', done: !!(state.skinPost.enabled && (state.imgPostCanvas || (state.imgRefined && state.mergeFaceMask))) },
     ];
 
@@ -2185,6 +2633,7 @@
       const btn = document.createElement('button');
       const isActive = state.activeStep === s.id;
       btn.className = `step-btn${isActive ? ' active' : ''}${s.done ? ' done' : ''}`;
+      btn.dataset.step = String(s.id);
       btn.innerHTML = `<span class="step-num">${s.done && !isActive ? '✓' : s.num}</span><span>${s.label}</span>`;
       if (isActive) {
         activeBtn = btn;
@@ -2257,9 +2706,26 @@
         if (isMobileLayout() && mobileSheetMode === 'expanded') setMobileSheetState('peek');
         syncViewportScene();
         renderStageToolbar();
+        renderSidebar();
       });
       if (state.img1Canvas) {
         addPill('🧠 IA Rosto/Cabeça', false, openFaceDetectModal);
+        addPill('🖌 + Face', state.step1Tool === 'brush-add', () => {
+          state.step1Tool = state.step1Tool === 'brush-add' ? 'cut' : 'brush-add';
+          state.step1View = 'split';
+          if (isMobileLayout() && mobileSheetMode === 'expanded') setMobileSheetState('peek');
+          syncViewportScene();
+          renderStageToolbar();
+          renderSidebar();
+        });
+        addPill('🧹 − Corpo', state.step1Tool === 'brush-erase', () => {
+          state.step1Tool = state.step1Tool === 'brush-erase' ? 'cut' : 'brush-erase';
+          state.step1View = 'split';
+          if (isMobileLayout() && mobileSheetMode === 'expanded') setMobileSheetState('peek');
+          syncViewportScene();
+          renderStageToolbar();
+          renderSidebar();
+        });
       }
       addPill('🔍 Precisão Lupa', state.precisionCut, togglePrecisionCut);
       if (strokeInfo.active || state.prevSelection1) {
@@ -2306,6 +2772,11 @@
         syncViewportScene();
         renderStageToolbar();
       });
+      if (state.img1Canvas && state.img2) {
+        addPill('📐 Cabeça/Ombros (IA)', false, openPropMatchModal);
+        addPill('🧬 Landmarks 3D', false, openLm3dModal);
+        addPill('⇆ Espelhar X', !!state.img2Transform.flipX, toggleImg2FlipX);
+      }
       addPill('🎯 Alinhar Olhos (IPD)', false, () => {
         openEyeCalibrateModal();
       });
@@ -2355,6 +2826,21 @@
           state.step3Tool = 'cut';
           syncViewportScene();
           renderStageToolbar();
+          renderSidebar();
+        });
+        addPill('🖌 + Face', state.step3Tool === 'brush-add', () => {
+          state.step3Tool = state.step3Tool === 'brush-add' ? 'cut' : 'brush-add';
+          state.step3View = 'split';
+          syncViewportScene();
+          renderStageToolbar();
+          renderSidebar();
+        });
+        addPill('🧹 − Corpo', state.step3Tool === 'brush-erase', () => {
+          state.step3Tool = state.step3Tool === 'brush-erase' ? 'cut' : 'brush-erase';
+          state.step3View = 'split';
+          syncViewportScene();
+          renderStageToolbar();
+          renderSidebar();
         });
         addPill('🔍 Precisão Lupa', state.precisionCut, togglePrecisionCut);
         if (strokeInfo.active || state.prevCustomSelection2) {
@@ -2421,6 +2907,60 @@
         syncViewportScene();
         renderStageToolbar();
       });
+      if (state.img1Canvas && state.imgFinalCanvas) {
+        const fp5 = document.createElement('button');
+        fp5.className = `tool-pill${state.flickerActive ? ' active flicker-active' : ''}`;
+        fp5.textContent = '👁️ Piscar A/B';
+        fp5.title = 'Segure ou toque para alternar entre imagem1 original e imagemFinal (Tecla F)';
+        stageModeToolbar.appendChild(fp5);
+        bindFlickerControl(fp5, true);
+      }
+    } else if (state.activeStep === 5.5) {
+      addPill('🎛 Detalhes Casados', state.step55View === 'details' && state.step55Tool === 'pan', () => {
+        state.step55Tool = 'pan';
+        state.step55View = 'details';
+        syncViewportScene();
+        renderStageToolbar();
+        renderSidebar();
+      });
+      addPill('🖌 Restaurar Original', state.step55Tool === 'restore-add', () => {
+        state.step55Tool = state.step55Tool === 'restore-add' ? 'pan' : 'restore-add';
+        if (isMobileLayout() && state.step55Tool !== 'pan' && mobileSheetMode === 'expanded') {
+          setMobileSheetState('peek');
+        }
+        syncViewportScene();
+        renderStageToolbar();
+        renderSidebar();
+      });
+      addPill('🧹 Apagar Restauro', state.step55Tool === 'restore-erase', () => {
+        state.step55Tool = state.step55Tool === 'restore-erase' ? 'pan' : 'restore-erase';
+        if (isMobileLayout() && state.step55Tool !== 'pan' && mobileSheetMode === 'expanded') {
+          setMobileSheetState('peek');
+        }
+        syncViewportScene();
+        renderStageToolbar();
+        renderSidebar();
+      });
+      addPill('↔ vs Pré-Detalhes', state.step55View === 'compare-pre', () => {
+        state.step55Tool = 'pan';
+        state.step55View = 'compare-pre';
+        syncViewportScene();
+        renderStageToolbar();
+      });
+      addPill('↔ vs imagem1', state.step55View === 'compare-img1', () => {
+        state.step55Tool = 'pan';
+        state.step55View = 'compare-img1';
+        syncViewportScene();
+        renderStageToolbar();
+      });
+      if (state.img1Canvas && state.imgFinalCanvas) {
+        const fp55 = document.createElement('button');
+        fp55.className = `tool-pill${state.flickerActive ? ' active flicker-active' : ''}`;
+        fp55.textContent = '👁️ Piscar A/B';
+        fp55.title = 'Segure ou toque para comparar com imagem1 original (Tecla F)';
+        stageModeToolbar.appendChild(fp55);
+        bindFlickerControl(fp55, true);
+      }
     } else if (state.activeStep === 6) {
       addPill('✨ Pós-Processado', state.step6View === 'post' && state.step6Tool === 'pan', () => {
         state.step6Tool = 'pan';
@@ -2468,6 +3008,14 @@
           syncAllUI();
           showToast('Amostragem restaurada para detecção automática de pele.');
         });
+      }
+      if (state.img1Canvas && state.imgPostCanvas) {
+        const fp6 = document.createElement('button');
+        fp6.className = `tool-pill${state.flickerActive ? ' active flicker-active' : ''}`;
+        fp6.textContent = '👁️ Piscar A/B';
+        fp6.title = 'Segure ou toque para alternar entre imagem1 original e Pós-Processamento (Tecla F)';
+        stageModeToolbar.appendChild(fp6);
+        bindFlickerControl(fp6, true);
       }
     }
 
@@ -2539,6 +3087,8 @@
       renderSidebarStep4();
     } else if (state.activeStep === 5) {
       renderSidebarStep5();
+    } else if (state.activeStep === 5.5) {
+      renderSidebarStep55();
     } else if (state.activeStep === 6) {
       renderSidebarStep6();
     }
@@ -2606,6 +3156,25 @@
           </button>
         </div>
         <div class="btn-row">
+          <button class="btn btn-sm ${state.step1Tool === 'brush-add' ? 'btn-primary' : ''}" style="flex:1" id="btnSbBrushAdd1" ${!state.img1Canvas ? 'disabled' : ''} title="Pincel para adicionar área ao Rosto/Cabeça">
+            🖌 + Face
+          </button>
+          <button class="btn btn-sm ${state.step1Tool === 'brush-erase' ? 'btn-amber' : ''}" style="flex:1" id="btnSbBrushErase1" ${!state.img1Canvas ? 'disabled' : ''} title="Pincel para remover do Rosto (devolver ao Corpo)">
+            🧹 − Corpo
+          </button>
+        </div>
+        ${
+          state.step1Tool === 'brush-add' || state.step1Tool === 'brush-erase'
+            ? `<div class="brush-bar">
+                <div class="control-row">
+                  <span class="control-label">Tamanho do pincel</span>
+                  <span class="control-val" id="valMaskBrush1">${state.maskBrushSize} px</span>
+                </div>
+                <input type="range" id="rngMaskBrush1" min="6" max="120" step="2" value="${state.maskBrushSize}" />
+              </div>`
+            : ''
+        }
+        <div class="btn-row">
           <button class="btn btn-sm" style="flex:1.4;font-weight:700" id="btnAutoSelectFace" title="Auto selecionar caso já possua imagem completa e rosto já isolado (complemento vira corpo)">
             ✨ Auto Selecionar
           </button>
@@ -2653,6 +3222,23 @@
 
     document.getElementById('btnSbPrecision1')?.addEventListener('click', togglePrecisionCut);
     document.getElementById('btnSbUndo1')?.addEventListener('click', undoCutAction);
+    document.getElementById('btnSbBrushAdd1')?.addEventListener('click', () => {
+      state.step1Tool = state.step1Tool === 'brush-add' ? 'cut' : 'brush-add';
+      state.step1View = 'split';
+      syncAllUI();
+    });
+    document.getElementById('btnSbBrushErase1')?.addEventListener('click', () => {
+      state.step1Tool = state.step1Tool === 'brush-erase' ? 'cut' : 'brush-erase';
+      state.step1View = 'split';
+      syncAllUI();
+    });
+    const rngBr1 = /** @type {HTMLInputElement | null} */ (document.getElementById('rngMaskBrush1'));
+    rngBr1?.addEventListener('input', () => {
+      state.maskBrushSize = Number(rngBr1.value) || 28;
+      const vEl = document.getElementById('valMaskBrush1');
+      if (vEl) vEl.textContent = `${state.maskBrushSize} px`;
+      viewport.setBrushOptions({ radiusPx: state.maskBrushSize });
+    });
     document.getElementById('sbSmoothCut1')?.addEventListener('click', smoothStep1Selection);
     document.getElementById('sbImportImg1')?.addEventListener('click', () => {
       if (isLowMemMobile()) pruneMemoryForStep(state.activeStep);
@@ -2827,6 +3413,17 @@
             <button class="btn btn-xs" id="btnSbFlicker" ${!state.img2 ? 'disabled' : ''} title="Segure para piscar/alternar com o original (Tecla F)">👁️ Piscar</button>
           </div>
         </div>
+        <div class="btn-row" style="margin-bottom:4px">
+          <button class="btn btn-sm btn-primary" style="flex:1.2;font-weight:700" id="btnSbPropMatchIA" ${!state.img2 || !state.img1Canvas ? 'disabled' : ''} title="Mede cabeça e ombros por IA (MediaPipe) nas duas imagens e ajusta a imagem2 para ficar proporcional à imagem1">
+            📐 Cabeça / Ombros (IA)
+          </button>
+          <button class="btn btn-sm" style="flex:1;font-weight:700" id="btnSbLandmarks3D" ${!state.img2 || !state.img1Canvas ? 'disabled' : ''} title="Alinha olhos, nariz e boca em 1 clique + verifica ângulo 3D Yaw/Pitch/Roll">
+            🧬 Landmarks 3D
+          </button>
+          <button class="btn btn-sm ${state.img2Transform.flipX ? 'btn-amber' : ''}" id="btnImg2FlipX" ${!state.img2 ? 'disabled' : ''} title="Espelha imagem2 horizontalmente (útil quando o rosto olha para o lado oposto)">
+            ⇆ Flip X
+          </button>
+        </div>
         <div class="control-row">
           <div class="control-label">
             <span>Escala</span>
@@ -2934,7 +3531,9 @@
     });
     document.getElementById('sbPasteImg2')?.addEventListener('click', () => triggerClipboardPaste(2));
     document.getElementById('sbFlipRole2')?.addEventListener('click', flipCorpoAndFaceRole);
-
+    document.getElementById('btnSbPropMatchIA')?.addEventListener('click', openPropMatchModal);
+    document.getElementById('btnSbLandmarks3D')?.addEventListener('click', openLm3dModal);
+    document.getElementById('btnImg2FlipX')?.addEventListener('click', toggleImg2FlipX);
     document.getElementById('btnSbEyeCalib')?.addEventListener('click', openEyeCalibrateModal);
     document.getElementById('btnSbAnatomic')?.addEventListener('click', () => {
       state.showAnatomicGuides = !state.showAnatomicGuides;
@@ -3126,7 +3725,7 @@
     });
 
     document.getElementById('btnImg2ResetContain')?.addEventListener('click', () => {
-      state.img2Transform = { x: 0, y: 0, scale: 1, rotation: 0 };
+      state.img2Transform = { x: 0, y: 0, scale: 1, rotation: 0, flipX: false };
       state.step2View = 'align';
       recomputeStep2Outputs();
       syncAllUI();
@@ -3138,7 +3737,7 @@
       const H1 = state.img1Canvas.height;
       const fitS = Math.min(W1 / state.img2.width, H1 / state.img2.height);
       const coverS = Math.max(W1 / state.img2.width, H1 / state.img2.height);
-      state.img2Transform = { x: 0, y: 0, scale: coverS / fitS };
+      state.img2Transform = { x: 0, y: 0, scale: coverS / fitS, rotation: 0, flipX: !!state.img2Transform.flipX };
       state.step2View = 'align';
       recomputeStep2Outputs();
       syncAllUI();
@@ -3198,13 +3797,30 @@
         `
             : `
           <div class="btn-row" style="margin-top:4px">
-            <button class="btn btn-xs btn-amber" style="flex:1" id="btnFlipCustom2" ${!state.customRawMask2 ? 'disabled' : ''}>
-              ⇄ Inverter
+            <button class="btn btn-xs ${state.step3Tool === 'brush-add' ? 'btn-primary' : ''}" style="flex:1" id="btnSbBrushAdd3" ${!state.imgMergeCanvas ? 'disabled' : ''}>
+              🖌 + Face
+            </button>
+            <button class="btn btn-xs ${state.step3Tool === 'brush-erase' ? 'btn-emerald' : ''}" style="flex:1" id="btnSbBrushErase3" ${!state.imgMergeCanvas ? 'disabled' : ''}>
+              🧹 − Corpo
+            </button>
+            <button class="btn btn-xs btn-amber" id="btnFlipCustom2" ${!state.customRawMask2 ? 'disabled' : ''}>
+              ⇄
             </button>
             <button class="btn btn-xs btn-ghost" id="btnClearCustom2" ${!state.customRawMask2 ? 'disabled' : ''}>
               Limpar
             </button>
           </div>
+          ${
+            state.step3Tool === 'brush-add' || state.step3Tool === 'brush-erase'
+              ? `<div class="brush-bar" style="margin-top:4px">
+                  <div class="control-row">
+                    <span class="control-label">Tamanho do pincel</span>
+                    <span class="control-val" id="valMaskBrush3">${state.maskBrushSize} px</span>
+                  </div>
+                  <input type="range" id="rngMaskBrush3" min="6" max="120" step="2" value="${state.maskBrushSize}" />
+                </div>`
+              : ''
+          }
           <div class="control-row">
             <div class="control-label">
               <span>Ajuste fino extra</span>
@@ -3309,6 +3925,24 @@
         updateSidebarThumbnails();
         scheduleAutoSaveProject();
       },
+    });
+
+    document.getElementById('btnSbBrushAdd3')?.addEventListener('click', () => {
+      state.step3Tool = state.step3Tool === 'brush-add' ? 'cut' : 'brush-add';
+      state.step3View = 'split';
+      syncAllUI();
+    });
+    document.getElementById('btnSbBrushErase3')?.addEventListener('click', () => {
+      state.step3Tool = state.step3Tool === 'brush-erase' ? 'cut' : 'brush-erase';
+      state.step3View = 'split';
+      syncAllUI();
+    });
+    const rngBr3 = /** @type {HTMLInputElement | null} */ (document.getElementById('rngMaskBrush3'));
+    rngBr3?.addEventListener('input', () => {
+      state.maskBrushSize = Number(rngBr3.value) || 28;
+      const vEl = document.getElementById('valMaskBrush3');
+      if (vEl) vEl.textContent = `${state.maskBrushSize} px`;
+      viewport.setBrushOptions({ radiusPx: state.maskBrushSize });
     });
 
     document.getElementById('btnFlipCustom2')?.addEventListener('click', flipCustomMergeRole);
@@ -3771,6 +4405,7 @@
       <div class="panel-card">
         <div class="card-header">
           <div class="card-title">Comparar &amp; Avançar</div>
+          <button class="btn btn-xs" id="btnSbFlicker5" ${disabledAttr} title="Segure ou toque para piscar com imagem1 original (Tecla F)">👁️ Piscar A/B</button>
         </div>
         <div class="segmented">
           <button class="seg-btn ${state.step5View === 'final' ? 'active' : ''}" id="segCmpNone">Final</button>
@@ -3778,16 +4413,17 @@
           <button class="seg-btn ${state.step5View === 'compare-merge' ? 'active' : ''}" id="segCmpMerge">vs Merge</button>
           <button class="seg-btn ${state.step5View === 'compare-img1' ? 'active' : ''}" id="segCmpImg1">vs img1</button>
         </div>
-        <button class="btn btn-primary btn-block" style="margin-top:2px" id="sbNextTo6" ${disabledAttr}>
-          Ir para Etapa 6: Pós-Processamento (Igualar Pele) →
+        <button class="btn btn-primary btn-block" style="margin-top:2px" id="sbNextTo55" ${disabledAttr}>
+          Avançar para Etapa 5.5: Ajustar Detalhes →
         </button>
       </div>
     `;
 
     bindCopyDownload('copyImgFinal', 'dlImgFinal', () => state.imgFinalCanvas, 'imagemFinal.png');
+    bindFlickerControl(document.getElementById('btnSbFlicker5'), true);
 
-    document.getElementById('sbNextTo6')?.addEventListener('click', () => {
-      navigateToStep(6);
+    document.getElementById('sbNextTo55')?.addEventListener('click', () => {
+      navigateToStep(5.5);
     });
 
     document.querySelectorAll('#techGrid .tech-btn').forEach((btn) => {
@@ -3879,6 +4515,210 @@
     });
   }
 
+  let _step55Raf = 0;
+  function scheduleStep55Update() {
+    updateSidebarLiveValues();
+    if (_step55Raf) return;
+    _step55Raf = requestAnimationFrame(() => {
+      _step55Raf = 0;
+      recomputeStep55Outputs(true, false);
+      syncViewportScene();
+      updateSidebarLiveValues();
+    });
+  }
+
+  function renderSidebarStep55() {
+    const dp = state.detailPolish;
+    const m = state.detailMetrics;
+    const outC = state.imgDetailsCanvas || state.imgFinalCanvas;
+    const dimText = outC ? `${outC.width} × ${outC.height} px` : 'Pendente';
+    const disabledAttr = !state.imgFinalCanvas ? 'disabled' : '';
+    const lightLabel = m && m.valid ? m.lightDirLabel : 'Frontal';
+
+    sidebarContent.innerHTML = `
+      <div class="panel-card highlight-cyan">
+        <div class="card-header">
+          <div class="card-title">5.5 Ajustar Detalhes</div>
+          <div style="display:flex;gap:4px;align-items:center">
+            <button class="btn btn-xs" id="btnSbFlicker55" ${disabledAttr} title="Segure ou toque para piscar com imagem1 original (Tecla F)">👁️ A/B</button>
+            <span class="badge cyan">${dimText}</span>
+          </div>
+        </div>
+        <div class="piece-grid single">
+          <div class="piece-card featured">
+            <div class="piece-thumb-wrap" id="thumbDetails"></div>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-sm btn-primary" style="flex:1;font-weight:700" id="btnAutoMatchDetails" ${disabledAttr}>
+            ✨ Auto-Calibrar Detalhes
+          </button>
+          <button class="btn btn-sm btn-ghost" id="btnResetDetails" ${disabledAttr} title="Zerar todos os ajustes de detalhes">
+            ↺ Zerar
+          </button>
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <div class="card-header">
+          <div class="card-title">Grão, Foco, Luz 2D &amp; Ambiente</div>
+          <span class="badge">${lightLabel}</span>
+        </div>
+
+        <div class="control-row">
+          <div class="control-label">
+            <span>Grão / Ruído ISO (casar textura)</span>
+            <span class="control-val" id="valDetGrain">${dp.grainStrength}%</span>
+          </div>
+          <input type="range" id="rngDetGrain" min="0" max="100" step="1" value="${dp.grainStrength}" ${disabledAttr} />
+        </div>
+
+        <div class="control-row">
+          <div class="control-label">
+            <span>Nitidez / Foco de Lente</span>
+            <span class="control-val" id="valDetSharp">${dp.sharpnessAdjust > 0 ? '+' : ''}${dp.sharpnessAdjust}%</span>
+          </div>
+          <input type="range" id="rngDetSharp" min="-100" max="100" step="1" value="${dp.sharpnessAdjust}" ${disabledAttr} />
+        </div>
+
+        <div class="control-row">
+          <div class="control-label">
+            <span>Direção de Luz / Relighting 2D</span>
+            <span class="control-val" id="valDetRelight">${dp.relightStrength}%</span>
+          </div>
+          <input type="range" id="rngDetRelight" min="0" max="100" step="1" value="${dp.relightStrength}" ${disabledAttr} />
+        </div>
+
+        <div class="control-row">
+          <div class="control-label">
+            <span>Balanço Esq ↔ Dir da Luz</span>
+            <span class="control-val" id="valDetRelightBias">${dp.relightBias > 0 ? '+' : ''}${dp.relightBias}</span>
+          </div>
+          <input type="range" id="rngDetRelightBias" min="-100" max="100" step="1" value="${dp.relightBias}" ${disabledAttr} />
+        </div>
+
+        <div class="control-row">
+          <div class="control-label">
+            <span>Color Cast Ambiente (cabelo/sombras)</span>
+            <span class="control-val" id="valDetCast">${dp.ambientCastStrength}%</span>
+          </div>
+          <input type="range" id="rngDetCast" min="0" max="100" step="1" value="${dp.ambientCastStrength}" ${disabledAttr} />
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <div class="card-header">
+          <div class="card-title">Pincel Restaurar Original (img1)</div>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-sm ${state.step55Tool === 'restore-add' ? 'btn-emerald' : ''}" style="flex:1" id="btnDetBrushRestore" ${disabledAttr} title="Pinte suavemente para recuperar cabelo, brinco ou colar da imagem1">
+            🖌 Restaurar img1
+          </button>
+          <button class="btn btn-sm ${state.step55Tool === 'restore-erase' ? 'btn-amber' : ''}" style="flex:1" id="btnDetBrushErase" ${disabledAttr}>
+            🧹 Apagar
+          </button>
+        </div>
+        <div class="control-row" style="margin-top:3px">
+          <div class="control-label">
+            <span>Tamanho do pincel</span>
+            <span class="control-val" id="valDetBrushSize">${state.restoreBrushSize} px</span>
+          </div>
+          <input type="range" id="rngDetBrushSize" min="6" max="140" step="2" value="${state.restoreBrushSize}" ${disabledAttr} />
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-xs" id="btnDetUndoBrush" ${!state.prevRestoreOrigMask ? 'disabled' : ''}>↩ Desfazer</button>
+          <button class="btn btn-xs btn-ghost" style="flex:1" id="btnDetClearBrush" ${!state.restoreOrigMask ? 'disabled' : ''}>Limpar Restauro</button>
+        </div>
+      </div>
+
+      <button class="btn btn-primary btn-block" id="sbNextTo6" ${disabledAttr}>
+        Ir para Etapa 6: Pós-Processamento (Igualar Pele) →
+      </button>
+    `;
+
+    bindFlickerControl(document.getElementById('btnSbFlicker55'), true);
+
+    document.getElementById('btnAutoMatchDetails')?.addEventListener('click', () => {
+      if (!state.imgFinalCanvas || !state.img1Canvas || !state.mergeFaceMask) return;
+      if (!state.detailMetrics) recomputeStep55Outputs(false, true);
+      const dm = state.detailMetrics;
+      state.detailPolish.enabled = true;
+      state.detailPolish.grainStrength = dm ? dm.recommendedGrain : 18;
+      state.detailPolish.sharpnessAdjust = dm ? dm.recommendedSharpness : 0;
+      state.detailPolish.relightStrength = 60;
+      state.detailPolish.ambientCastStrength = 55;
+      recomputeStep55Outputs(true, false);
+      syncAllUI();
+      scheduleAutoSaveProject(500);
+      showToast('✨ Detalhes calibrados automaticamente a partir da imagem1!');
+    });
+
+    document.getElementById('btnResetDetails')?.addEventListener('click', () => {
+      state.detailPolish = {
+        enabled: true,
+        grainStrength: 0,
+        sharpnessAdjust: 0,
+        relightStrength: 0,
+        relightBias: 0,
+        ambientCastStrength: 0,
+        featherPx: 16,
+      };
+      state.restoreOrigMask = null;
+      state.prevRestoreOrigMask = null;
+      recomputeStep55Outputs(true, false);
+      syncAllUI();
+    });
+
+    const bindRange55 = (id, assignFn) => {
+      const el = /** @type {HTMLInputElement | null} */ (document.getElementById(id));
+      el?.addEventListener('input', () => {
+        assignFn(Number(el.value));
+        scheduleStep55Update();
+      });
+      el?.addEventListener('change', () => {
+        recomputeStep55Outputs(true, false);
+        syncViewportScene();
+        updateSidebarThumbnails();
+        scheduleAutoSaveProject(500);
+      });
+    };
+
+    bindRange55('rngDetGrain', (v) => { state.detailPolish.grainStrength = v; });
+    bindRange55('rngDetSharp', (v) => { state.detailPolish.sharpnessAdjust = v; });
+    bindRange55('rngDetRelight', (v) => { state.detailPolish.relightStrength = v; });
+    bindRange55('rngDetRelightBias', (v) => { state.detailPolish.relightBias = v; });
+    bindRange55('rngDetCast', (v) => { state.detailPolish.ambientCastStrength = v; });
+
+    document.getElementById('btnDetBrushRestore')?.addEventListener('click', () => {
+      state.step55Tool = state.step55Tool === 'restore-add' ? 'pan' : 'restore-add';
+      syncAllUI();
+    });
+    document.getElementById('btnDetBrushErase')?.addEventListener('click', () => {
+      state.step55Tool = state.step55Tool === 'restore-erase' ? 'pan' : 'restore-erase';
+      syncAllUI();
+    });
+
+    const rngBS = /** @type {HTMLInputElement | null} */ (document.getElementById('rngDetBrushSize'));
+    rngBS?.addEventListener('input', () => {
+      state.restoreBrushSize = Number(rngBS.value) || 32;
+      const vEl = document.getElementById('valDetBrushSize');
+      if (vEl) vEl.textContent = `${state.restoreBrushSize} px`;
+      viewport.setBrushOptions({ radiusPx: state.restoreBrushSize });
+    });
+
+    document.getElementById('btnDetUndoBrush')?.addEventListener('click', undoCutAction);
+    document.getElementById('btnDetClearBrush')?.addEventListener('click', () => {
+      state.prevRestoreOrigMask = state.restoreOrigMask ? new Uint8Array(state.restoreOrigMask) : null;
+      state.restoreOrigMask = null;
+      recomputeStep55Outputs(true, false);
+      syncAllUI();
+    });
+
+    document.getElementById('sbNextTo6')?.addEventListener('click', () => {
+      navigateToStep(6);
+    });
+  }
+
   let _step6RafPending = false;
   let _step6CommitTimer = 0;
   function commitStep6FullRes() {
@@ -3924,7 +4764,7 @@
 
     const sp = state.skinPost;
     const diag = state.skinDiagnostics;
-    const disabledAttr = !state.imgFinalCanvas ? 'disabled' : '';
+    const disabledAttr = !(state.imgDetailsCanvas || state.imgFinalCanvas) ? 'disabled' : '';
 
     /** @type {{ id: SkinPostMethod, title: string, sub: string, span2?: boolean }[]} */
     const skinMethods = [
@@ -4150,6 +4990,7 @@
         </div>
 
         <div class="btn-row">
+          <button class="btn btn-sm" id="btnSbFlicker6" ${disabledAttr} title="Segure ou toque para piscar com imagem1 original (Tecla F)">👁️ A/B</button>
           <button class="btn btn-emerald btn-sm" style="flex:1" id="copyImgPost" ${disabledAttr}>
             📋 Copiar Final
           </button>
@@ -4171,6 +5012,7 @@
       </div>
     `;
 
+    bindFlickerControl(document.getElementById('btnSbFlicker6'), true);
     bindCopyDownload(
       'copyImgPost',
       'dlImgPost',
@@ -4408,6 +5250,14 @@
           ? Math.max(0.85, state.finalMerge.colorMatchStrength)
           : state.finalMerge.colorMatchStrength;
       setTxt('valColorMatch', `${Math.round(effC * 100)}%`);
+    } else if (state.activeStep === 5.5) {
+      const dp = state.detailPolish;
+      setTxt('valDetGrain', `${dp.grainStrength}%`);
+      setTxt('valDetSharp', `${dp.sharpnessAdjust > 0 ? '+' : ''}${dp.sharpnessAdjust}%`);
+      setTxt('valDetRelight', `${dp.relightStrength}%`);
+      setTxt('valDetRelightBias', `${dp.relightBias > 0 ? '+' : ''}${dp.relightBias}`);
+      setTxt('valDetCast', `${dp.ambientCastStrength}%`);
+      setTxt('valDetBrushSize', `${state.restoreBrushSize} px`);
     } else if (state.activeStep === 6) {
       const sp = state.skinPost;
       setTxt('valSkinStrength', `${Math.round(sp.strength * 100)}%`);
@@ -4457,6 +5307,8 @@
       mountThumb(document.getElementById('thumbFacePrec'), state.facePrecisaCanvas);
     } else if (state.activeStep === 5) {
       mountThumb(document.getElementById('thumbFinal'), state.imgFinalCanvas);
+    } else if (state.activeStep === 5.5) {
+      mountThumb(document.getElementById('thumbDetails'), state.imgDetailsCanvas || state.imgFinalCanvas);
     } else if (state.activeStep === 6) {
       mountThumb(document.getElementById('thumbPostFinal'), state.imgPostCanvas);
     }
@@ -4978,6 +5830,14 @@
     smoothPx: 3,
     shoulderPct: 70,
     includeCollar: true,
+    excludeChest: false,
+    chestTopPct: 50,
+    chestWidthPct: 90,
+    tiltOffsetDeg: 0,
+    detectedTiltDeg: 0,
+    selectedFaceIndex: 0,
+    /** @type {{ index: number, cx: number, cy: number, bbox: RectBox, count: number }[]} */
+    detectedFaces: [],
     /** @type {{ categories: Uint8Array, width: number, height: number, labels: string[] } | null} */
     catData: null,
     /** @type {HTMLCanvasElement | null} */
@@ -4993,6 +5853,8 @@
   function clearFaceDetectCache() {
     faceDetectState.runToken++;
     faceDetectState.running = false;
+    faceDetectState.selectedFaceIndex = 0;
+    faceDetectState.detectedFaces = [];
     faceDetectState.catData = null;
     faceDetectState.catForCanvas = null;
     if (faceDetectState.previewBgCanvas) {
@@ -5048,6 +5910,40 @@
 
     const chkCollar = /** @type {HTMLInputElement | null} */ (document.getElementById('chkFdCollar'));
     if (chkCollar) chkCollar.checked = faceDetectState.includeCollar;
+
+    const chestBox = document.getElementById('fdChestBox');
+    if (chestBox) {
+      chestBox.style.display = faceDetectState.mode === 'face' ? 'none' : '';
+    }
+    const btnChest = document.getElementById('btnFdExcludeChest');
+    if (btnChest) {
+      btnChest.classList.toggle('active', faceDetectState.excludeChest);
+      btnChest.setAttribute('aria-pressed', faceDetectState.excludeChest ? 'true' : 'false');
+      btnChest.textContent = `🛡️ Não selecionar seios / tórax: ${faceDetectState.excludeChest ? 'ON' : 'OFF'}`;
+    }
+    const chestSliders = document.getElementById('fdChestSliders');
+    if (chestSliders) {
+      chestSliders.style.display = faceDetectState.excludeChest ? '' : 'none';
+    }
+    const rngChestTop = /** @type {HTMLInputElement | null} */ (document.getElementById('rngFdChestTop'));
+    const valChestTop = document.getElementById('valFdChestTop');
+    if (rngChestTop) rngChestTop.value = String(faceDetectState.chestTopPct);
+    if (valChestTop) valChestTop.textContent = `${faceDetectState.chestTopPct}%`;
+
+    const rngChestW = /** @type {HTMLInputElement | null} */ (document.getElementById('rngFdChestWidth'));
+    const valChestW = document.getElementById('valFdChestWidth');
+    if (rngChestW) rngChestW.value = String(faceDetectState.chestWidthPct);
+    if (valChestW) valChestW.textContent = `${faceDetectState.chestWidthPct}%`;
+
+    const rngTilt = /** @type {HTMLInputElement | null} */ (document.getElementById('rngFdTiltOffset'));
+    const valTilt = document.getElementById('valFdTilt');
+    if (rngTilt) rngTilt.value = String(faceDetectState.tiltOffsetDeg);
+    if (valTilt) {
+      const det = faceDetectState.detectedTiltDeg || 0;
+      const off = faceDetectState.tiltOffsetDeg || 0;
+      valTilt.textContent =
+        `Auto ${det > 0 ? '+' : ''}${det}°` + (off !== 0 ? ` (${off > 0 ? '+' : ''}${off}°)` : '');
+    }
   }
 
   function prepareFaceDetectPreviewBg() {
@@ -5116,8 +6012,50 @@
         smoothPx: previewSmooth,
         shoulderDepth: faceDetectState.shoulderPct / 100,
         includeCollar: faceDetectState.includeCollar,
+        excludeChest: faceDetectState.mode !== 'face' && faceDetectState.excludeChest,
+        chestTop: faceDetectState.chestTopPct / 100,
+        chestWidth: faceDetectState.chestWidthPct / 100,
+        tiltOffsetDeg: faceDetectState.tiltOffsetDeg,
+        faceIndex: faceDetectState.selectedFaceIndex,
       }
     );
+
+    faceDetectState.detectedTiltDeg = res.detectedTiltDeg || 0;
+    faceDetectState.detectedFaces = res.faces || [];
+    faceDetectState.selectedFaceIndex = res.selectedFaceIndex || 0;
+
+    const multiBar = document.getElementById('fdMultiFaceBar');
+    if (multiBar) {
+      if (faceDetectState.detectedFaces.length > 1) {
+        multiBar.style.display = 'flex';
+        multiBar.innerHTML =
+          '<span>Múltiplos rostos:</span>' +
+          faceDetectState.detectedFaces
+            .map(
+              (f, idx) =>
+                `<button type="button" class="fd-face-chip ${
+                  idx === faceDetectState.selectedFaceIndex ? 'active' : ''
+                }" data-fd-face="${idx}">Pessoa ${idx + 1}</button>`
+            )
+            .join('');
+        multiBar.querySelectorAll('[data-fd-face]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            faceDetectState.selectedFaceIndex = Number(btn.getAttribute('data-fd-face')) || 0;
+            updateFaceDetectPreview();
+          });
+        });
+      } else {
+        multiBar.style.display = 'none';
+        multiBar.innerHTML = '';
+      }
+    }
+    const valTilt = document.getElementById('valFdTilt');
+    if (valTilt) {
+      const det = faceDetectState.detectedTiltDeg;
+      const off = faceDetectState.tiltOffsetDeg || 0;
+      valTilt.textContent =
+        `Auto ${det > 0 ? '+' : ''}${det}°` + (off !== 0 ? ` (${off > 0 ? '+' : ''}${off}°)` : '');
+    }
 
     if (!res.hasFace) {
       const pCtx = prevCanvas.getContext('2d');
@@ -5136,7 +6074,9 @@
       faceDetectState.previewBgCanvas,
       res.mask,
       faceDetectState.previewW,
-      faceDetectState.previewH
+      faceDetectState.previewH,
+      faceDetectState.detectedFaces,
+      faceDetectState.selectedFaceIndex
     );
 
     const pct = ((res.facePixels / Math.max(1, faceDetectState.previewW * faceDetectState.previewH)) * 100).toFixed(1);
@@ -5148,7 +6088,9 @@
         : 'Cabeça até os Ombros';
 
     if (summaryEl) {
-      summaryEl.textContent = `${modeLabel} • ~${pct}% da imagem selecionada • Folga +${faceDetectState.marginPx} px`;
+      const chestTag =
+        faceDetectState.mode !== 'face' && faceDetectState.excludeChest ? ' • Seios protegidos' : '';
+      summaryEl.textContent = `${modeLabel} • ~${pct}% da imagem selecionada • Folga +${faceDetectState.marginPx} px${chestTag}`;
     }
     if (btnApply) btnApply.disabled = false;
   }
@@ -5229,6 +6171,11 @@
       smoothPx: faceDetectState.smoothPx,
       shoulderDepth: faceDetectState.shoulderPct / 100,
       includeCollar: faceDetectState.includeCollar,
+      excludeChest: faceDetectState.mode !== 'face' && faceDetectState.excludeChest,
+      chestTop: faceDetectState.chestTopPct / 100,
+      chestWidth: faceDetectState.chestWidthPct / 100,
+      tiltOffsetDeg: faceDetectState.tiltOffsetDeg,
+      faceIndex: faceDetectState.selectedFaceIndex,
     });
 
     if (!res.hasFace) {
@@ -5280,6 +6227,10 @@
     const rngSmooth = /** @type {HTMLInputElement | null} */ (document.getElementById('rngFdSmooth'));
     const rngShoulder = /** @type {HTMLInputElement | null} */ (document.getElementById('rngFdShoulder'));
     const chkCollar = /** @type {HTMLInputElement | null} */ (document.getElementById('chkFdCollar'));
+    const btnExcludeChest = document.getElementById('btnFdExcludeChest');
+    const rngChestTop = /** @type {HTMLInputElement | null} */ (document.getElementById('rngFdChestTop'));
+    const rngChestWidth = /** @type {HTMLInputElement | null} */ (document.getElementById('rngFdChestWidth'));
+    const rngTiltOffset = /** @type {HTMLInputElement | null} */ (document.getElementById('rngFdTiltOffset'));
 
     btnClose?.addEventListener('click', closeFaceDetectModal);
     btnCancel?.addEventListener('click', closeFaceDetectModal);
@@ -5294,6 +6245,31 @@
     });
 
     btnApply?.addEventListener('click', applyFaceDetectMask);
+
+    const prevCanvas = /** @type {HTMLCanvasElement | null} */ (
+      document.getElementById('canvasFaceDetectPreview')
+    );
+    prevCanvas?.addEventListener('click', (e) => {
+      if (!faceDetectState.detectedFaces || faceDetectState.detectedFaces.length <= 1) return;
+      const rect = prevCanvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const px = ((e.clientX - rect.left) * prevCanvas.width) / rect.width;
+      const py = ((e.clientY - rect.top) * prevCanvas.height) / rect.height;
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      for (const f of faceDetectState.detectedFaces) {
+        const d = Math.hypot(px - f.cx, py - f.cy);
+        const maxR = Math.max(f.bbox.w, f.bbox.h) * 0.9;
+        if (d <= maxR && d < bestDist) {
+          bestDist = d;
+          bestIdx = f.index;
+        }
+      }
+      if (bestIdx >= 0 && bestIdx !== faceDetectState.selectedFaceIndex) {
+        faceDetectState.selectedFaceIndex = bestIdx;
+        updateFaceDetectPreview();
+      }
+    });
 
     modeGrid?.querySelectorAll('.fd-mode-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -5330,6 +6306,597 @@
     chkCollar?.addEventListener('change', () => {
       faceDetectState.includeCollar = !!chkCollar.checked;
       updateFaceDetectPreview();
+    });
+
+    btnExcludeChest?.addEventListener('click', () => {
+      faceDetectState.excludeChest = !faceDetectState.excludeChest;
+      syncFaceDetectControlsUI();
+      updateFaceDetectPreview();
+    });
+
+    rngChestTop?.addEventListener('input', () => {
+      faceDetectState.chestTopPct = Number(rngChestTop.value) || 50;
+      const valEl = document.getElementById('valFdChestTop');
+      if (valEl) valEl.textContent = `${faceDetectState.chestTopPct}%`;
+      updateFaceDetectPreview();
+    });
+
+    rngChestWidth?.addEventListener('input', () => {
+      faceDetectState.chestWidthPct = Number(rngChestWidth.value) || 90;
+      const valEl = document.getElementById('valFdChestWidth');
+      if (valEl) valEl.textContent = `${faceDetectState.chestWidthPct}%`;
+      updateFaceDetectPreview();
+    });
+
+    rngTiltOffset?.addEventListener('input', () => {
+      faceDetectState.tiltOffsetDeg = Number(rngTiltOffset.value) || 0;
+      updateFaceDetectPreview();
+    });
+  }
+
+  // ===========================================================================
+  // Modal: Proporção IA — Cabeça & Ombros (Etapa 2: imagem2 -> imagem1)
+  // ===========================================================================
+  const modalPropMatch = /** @type {HTMLElement | null} */ (
+    document.getElementById('modalPropMatch')
+  );
+
+  const propMatchState = {
+    open: false,
+    /** @type {'head' | 'balanced' | 'shoulders'} */
+    metric: 'balanced',
+    alignPosition: true,
+    alignRotation: true,
+    scaleBiasPct: 0,
+    /** @type {any} */
+    m1: null,
+    /** @type {any} */
+    m2: null,
+    /** @type {HTMLCanvasElement | null} */
+    m1ForCanvas: null,
+    /** @type {LoadedImage | null} */
+    m2ForImg: null,
+    /** @type {any} */
+    calcResult: null,
+    runToken: 0,
+  };
+
+  function clearPropMatchCache() {
+    propMatchState.runToken++;
+    propMatchState.m1 = null;
+    propMatchState.m2 = null;
+    propMatchState.m1ForCanvas = null;
+    propMatchState.m2ForImg = null;
+    propMatchState.calcResult = null;
+    const c1 = /** @type {HTMLCanvasElement | null} */ (document.getElementById('canvasPropImg1'));
+    const c2 = /** @type {HTMLCanvasElement | null} */ (document.getElementById('canvasPropImg2'));
+    if (c1) {
+      c1.width = 1;
+      c1.height = 1;
+    }
+    if (c2) {
+      c2.width = 1;
+      c2.height = 1;
+    }
+  }
+
+  function setPropMatchOverlay(show, text = '', isError = false) {
+    const overlay = document.getElementById('pmStatusOverlay');
+    const txt = document.getElementById('pmStatusText');
+    if (!overlay || !txt) return;
+    txt.textContent = text;
+    overlay.classList.toggle('hidden', !show);
+    overlay.classList.toggle('is-error', isError);
+  }
+
+  function syncPropMatchControlsUI() {
+    const grid = document.getElementById('pmMetricGrid');
+    if (grid) {
+      grid.querySelectorAll('.fd-mode-btn').forEach((btn) => {
+        btn.classList.toggle('active', btn.getAttribute('data-pm-metric') === propMatchState.metric);
+      });
+    }
+    const chkPos = /** @type {HTMLInputElement | null} */ (document.getElementById('chkPmAlignPos'));
+    const chkRot = /** @type {HTMLInputElement | null} */ (document.getElementById('chkPmAlignRot'));
+    const rngBias = /** @type {HTMLInputElement | null} */ (document.getElementById('rngPmBias'));
+    const valBias = document.getElementById('valPmBias');
+    if (chkPos) chkPos.checked = propMatchState.alignPosition;
+    if (chkRot) chkRot.checked = propMatchState.alignRotation;
+    if (rngBias) rngBias.value = String(propMatchState.scaleBiasPct);
+    if (valBias) {
+      valBias.textContent = `${propMatchState.scaleBiasPct > 0 ? '+' : ''}${propMatchState.scaleBiasPct}%`;
+    }
+  }
+
+  function updatePropMatchStatsLabels() {
+    const b1 = document.getElementById('badgePropImg1');
+    const s1 = document.getElementById('statsPropImg1');
+    const b2 = document.getElementById('badgePropImg2');
+    const s2 = document.getElementById('statsPropImg2');
+
+    const fmtMetrics = (m, bEl, sEl, badgeCls) => {
+      if (!bEl || !sEl) return;
+      if (!m || !m.hasFace) {
+        bEl.className = 'badge amber';
+        bEl.textContent = 'Sem rosto';
+        sEl.textContent = 'Rosto não identificado';
+        return;
+      }
+      bEl.className = `badge ${badgeCls}`;
+      bEl.textContent = `${m.torsoAngleDeg > 0 ? '+' : ''}${m.torsoAngleDeg}°`;
+      const shTxt = m.hasShoulders ? `${Math.round(m.shoulderWidth)}px` : '—';
+      sEl.textContent = `Cabeça: ${Math.round(m.headSize)}px • Ombros: ${shTxt}`;
+    };
+
+    fmtMetrics(propMatchState.m1, b1, s1, 'cyan');
+    fmtMetrics(propMatchState.m2, b2, s2, 'emerald');
+  }
+
+  function updatePropMatchCalc() {
+    const banner = document.getElementById('pmResultBanner');
+    const btnApply = /** @type {HTMLButtonElement | null} */ (document.getElementById('btnPmApply'));
+    const m1 = propMatchState.m1;
+    const m2 = propMatchState.m2;
+
+    if (!FaceSeg || !state.img1Canvas || !state.img2 || !m1 || !m2 || !m1.hasFace || !m2.hasFace) {
+      propMatchState.calcResult = null;
+      if (banner) {
+        banner.textContent =
+          m1 && m2 && (!m1.hasFace || !m2.hasFace)
+            ? 'Rosto não detectado em uma das imagens. Use 🎯 Alinhar Olhos ou ajuste manual.'
+            : 'Aguardando medição das imagens 1 e 2...';
+      }
+      if (btnApply) btnApply.disabled = true;
+      return;
+    }
+
+    const res = FaceSeg.computeProportionMatchTransform(
+      m1,
+      m2,
+      state.img2.width,
+      state.img2.height,
+      state.img1Canvas.width,
+      state.img1Canvas.height,
+      {
+        metric: propMatchState.metric,
+        alignPosition: propMatchState.alignPosition,
+        alignRotation: propMatchState.alignRotation,
+        scaleBiasPct: propMatchState.scaleBiasPct,
+      }
+    );
+    propMatchState.calcResult = res;
+
+    if (banner) {
+      const mLabel =
+        res.usedMetric === 'head'
+          ? 'Cabeça'
+          : res.usedMetric === 'shoulders'
+          ? 'Ombros'
+          : 'Equilibrado (65/35)';
+      const fallbackTxt = res.fellBackToHead ? ' (sem ombros → usado cabeça)' : '';
+      banner.textContent = `Métrica: ${mLabel}${fallbackTxt} • Escala: ${Math.round(res.scale * 100)}% • Rotação: ${res.rotation > 0 ? '+' : ''}${res.rotation.toFixed(1)}°`;
+    }
+    if (btnApply) btnApply.disabled = false;
+  }
+
+  async function runPropMatchAnalysis() {
+    if (!FaceSeg || !state.img1Canvas || !state.img2) return;
+    const token = ++propMatchState.runToken;
+    const btnApply = /** @type {HTMLButtonElement | null} */ (document.getElementById('btnPmApply'));
+    if (btnApply) btnApply.disabled = true;
+    setPropMatchOverlay(true, 'Medindo cabeça e ombros na imagem1...', false);
+
+    try {
+      // Run sequentially so only one lightweight segmentation payload lives in memory at a time
+      const cat1 = await FaceSeg.segmentImageCategories(state.img1Canvas, (msg) => {
+        if (token === propMatchState.runToken && propMatchState.open) {
+          setPropMatchOverlay(true, `imagem1: ${msg}`, false);
+        }
+      });
+      if (token !== propMatchState.runToken || !propMatchState.open) return;
+
+      const m1 = FaceSeg.measureHeadAndShoulders(
+        cat1,
+        state.img1Canvas.width,
+        state.img1Canvas.height
+      );
+
+      setPropMatchOverlay(true, 'Medindo cabeça e ombros na imagem2...', false);
+      const cat2 = await FaceSeg.segmentImageCategories(state.img2.img, (msg) => {
+        if (token === propMatchState.runToken && propMatchState.open) {
+          setPropMatchOverlay(true, `imagem2: ${msg}`, false);
+        }
+      });
+      if (token !== propMatchState.runToken || !propMatchState.open) return;
+
+      const m2 = FaceSeg.measureHeadAndShoulders(cat2, state.img2.width, state.img2.height);
+
+      propMatchState.m1 = m1;
+      propMatchState.m2 = m2;
+      propMatchState.m1ForCanvas = state.img1Canvas;
+      propMatchState.m2ForImg = state.img2;
+
+      const c1 = /** @type {HTMLCanvasElement | null} */ (document.getElementById('canvasPropImg1'));
+      const c2 = /** @type {HTMLCanvasElement | null} */ (document.getElementById('canvasPropImg2'));
+      if (c1) FaceSeg.renderProportionOverlay(c1, state.img1Canvas, m1);
+      if (c2) FaceSeg.renderProportionOverlay(c2, state.img2.img, m2);
+
+      setPropMatchOverlay(false, '', false);
+      updatePropMatchStatsLabels();
+      updatePropMatchCalc();
+    } catch (err) {
+      if (token !== propMatchState.runToken || !propMatchState.open) return;
+      const errMsg =
+        'Falha ao carregar MediaPipe. Verifique sua conexão na 1ª utilização e clique em "Reanalisar".';
+      setPropMatchOverlay(true, errMsg, true);
+      const banner = document.getElementById('pmResultBanner');
+      if (banner) banner.textContent = (err && err.message) ? `Erro: ${err.message}` : errMsg;
+      if (btnApply) btnApply.disabled = true;
+    }
+  }
+
+  function openPropMatchModal() {
+    if (!state.img1Canvas || !state.img2) {
+      showToast('Carregue imagem1 e imagem2 antes de medir proporções.', true);
+      return;
+    }
+    if (!FaceSeg) {
+      showToast('Módulo de detecção IA indisponível.', true);
+      return;
+    }
+    propMatchState.open = true;
+    syncPropMatchControlsUI();
+    modalPropMatch?.classList.add('open');
+
+    if (
+      propMatchState.m1 &&
+      propMatchState.m2 &&
+      propMatchState.m1ForCanvas === state.img1Canvas &&
+      propMatchState.m2ForImg === state.img2
+    ) {
+      const c1 = /** @type {HTMLCanvasElement | null} */ (document.getElementById('canvasPropImg1'));
+      const c2 = /** @type {HTMLCanvasElement | null} */ (document.getElementById('canvasPropImg2'));
+      if (c1) FaceSeg.renderProportionOverlay(c1, state.img1Canvas, propMatchState.m1);
+      if (c2) FaceSeg.renderProportionOverlay(c2, state.img2.img, propMatchState.m2);
+      setPropMatchOverlay(false, '', false);
+      updatePropMatchStatsLabels();
+      updatePropMatchCalc();
+    } else {
+      runPropMatchAnalysis();
+    }
+  }
+
+  function closePropMatchModal() {
+    propMatchState.open = false;
+    modalPropMatch?.classList.remove('open');
+    clearPropMatchCache();
+  }
+
+  function applyPropMatchTransform() {
+    if (!propMatchState.calcResult || !state.img2) return;
+    const res = propMatchState.calcResult;
+    state.img2Transform = {
+      x: propMatchState.alignPosition ? res.x : state.img2Transform.x,
+      y: propMatchState.alignPosition ? res.y : state.img2Transform.y,
+      scale: res.scale,
+      rotation: propMatchState.alignRotation ? res.rotation : state.img2Transform.rotation || 0,
+    };
+    state.step2View = 'align';
+    recomputeStep2Outputs();
+    closePropMatchModal();
+    syncAllUI();
+    scheduleAutoSaveProject(500);
+    showToast(
+      `📐 Proporção aplicada! Escala ${Math.round(res.scale * 100)}% • Rotação ${res.rotation > 0 ? '+' : ''}${res.rotation.toFixed(1)}°`
+    );
+  }
+
+  function initPropMatchModal() {
+    const btnClose = document.getElementById('btnClosePropMatch');
+    const btnCancel = document.getElementById('btnPmCancel');
+    const btnRetry = document.getElementById('btnPmRetry');
+    const btnApply = document.getElementById('btnPmApply');
+    const metricGrid = document.getElementById('pmMetricGrid');
+    const chkPos = /** @type {HTMLInputElement | null} */ (document.getElementById('chkPmAlignPos'));
+    const chkRot = /** @type {HTMLInputElement | null} */ (document.getElementById('chkPmAlignRot'));
+    const rngBias = /** @type {HTMLInputElement | null} */ (document.getElementById('rngPmBias'));
+
+    btnClose?.addEventListener('click', closePropMatchModal);
+    btnCancel?.addEventListener('click', closePropMatchModal);
+    modalPropMatch?.addEventListener('click', (e) => {
+      if (e.target === modalPropMatch) closePropMatchModal();
+    });
+
+    btnRetry?.addEventListener('click', () => {
+      propMatchState.m1 = null;
+      propMatchState.m2 = null;
+      runPropMatchAnalysis();
+    });
+
+    btnApply?.addEventListener('click', applyPropMatchTransform);
+
+    metricGrid?.querySelectorAll('.fd-mode-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const m = btn.getAttribute('data-pm-metric');
+        if (m === 'head' || m === 'balanced' || m === 'shoulders') {
+          propMatchState.metric = m;
+          syncPropMatchControlsUI();
+          updatePropMatchCalc();
+        }
+      });
+    });
+
+    chkPos?.addEventListener('change', () => {
+      propMatchState.alignPosition = !!chkPos.checked;
+      updatePropMatchCalc();
+    });
+
+    chkRot?.addEventListener('change', () => {
+      propMatchState.alignRotation = !!chkRot.checked;
+      updatePropMatchCalc();
+    });
+
+    rngBias?.addEventListener('input', () => {
+      propMatchState.scaleBiasPct = Number(rngBias.value) || 0;
+      const valEl = document.getElementById('valPmBias');
+      if (valEl) {
+        valEl.textContent = `${propMatchState.scaleBiasPct > 0 ? '+' : ''}${propMatchState.scaleBiasPct}%`;
+      }
+      updatePropMatchCalc();
+    });
+  }
+
+  // ===========================================================================
+  // Modal: Alinhar por Landmarks 3D (MediaPipe Face Landmarker)
+  // ===========================================================================
+  const modalLandmarks3D = /** @type {HTMLElement | null} */ (
+    document.getElementById('modalLandmarks3D')
+  );
+
+  const lm3dState = {
+    open: false,
+    flipX: false,
+    /** @type {any} */
+    lm1: null,
+    /** @type {any} */
+    lm2: null,
+    /** @type {HTMLCanvasElement | null} */
+    lm1ForCanvas: null,
+    /** @type {LoadedImage | null} */
+    lm2ForImg: null,
+    /** @type {any} */
+    calcResult: null,
+    runToken: 0,
+  };
+
+  function clearLm3dCache() {
+    lm3dState.runToken++;
+    lm3dState.lm1 = null;
+    lm3dState.lm2 = null;
+    lm3dState.lm1ForCanvas = null;
+    lm3dState.lm2ForImg = null;
+    lm3dState.calcResult = null;
+    const c1 = /** @type {HTMLCanvasElement | null} */ (document.getElementById('canvasLmImg1'));
+    const c2 = /** @type {HTMLCanvasElement | null} */ (document.getElementById('canvasLmImg2'));
+    if (c1) {
+      c1.width = 1;
+      c1.height = 1;
+    }
+    if (c2) {
+      c2.width = 1;
+      c2.height = 1;
+    }
+  }
+
+  function setLm3dOverlay(show, text = '', isError = false) {
+    const ov = document.getElementById('pmLmOverlay');
+    const txt = document.getElementById('pmLmStatusText');
+    if (!ov || !txt) return;
+    txt.textContent = text;
+    ov.classList.toggle('hidden', !show);
+    ov.classList.toggle('is-error', isError);
+  }
+
+  function updateLm3dStatsAndPreview() {
+    const b1 = document.getElementById('badgeLmImg1');
+    const s1 = document.getElementById('statsLmImg1');
+    const b2 = document.getElementById('badgeLmImg2');
+    const s2 = document.getElementById('statsLmImg2');
+
+    const fmtLm = (lm, bEl, sEl, badgeCls, isFlipped) => {
+      if (!bEl || !sEl) return;
+      if (!lm || !lm.hasFace) {
+        bEl.className = 'badge amber';
+        bEl.textContent = 'Sem rosto';
+        sEl.textContent = 'Rosto não detectado';
+        return;
+      }
+      const p = lm.pose || { yaw: 0, pitch: 0, roll: 0 };
+      const yaw = isFlipped ? -p.yaw : p.yaw;
+      const roll = isFlipped ? -p.roll : p.roll;
+      bEl.className = `badge ${badgeCls}`;
+      bEl.textContent = `Yaw ${yaw > 0 ? '+' : ''}${yaw}°`;
+      sEl.textContent = `Yaw ${yaw}° • Pitch ${p.pitch}° • Roll ${roll}°`;
+    };
+
+    fmtLm(lm3dState.lm1, b1, s1, 'cyan', false);
+    fmtLm(lm3dState.lm2, b2, s2, 'emerald', lm3dState.flipX);
+
+    const c1 = /** @type {HTMLCanvasElement | null} */ (document.getElementById('canvasLmImg1'));
+    const c2 = /** @type {HTMLCanvasElement | null} */ (document.getElementById('canvasLmImg2'));
+    if (FaceSeg && c1 && state.img1Canvas) {
+      FaceSeg.renderLandmarks3DOverlay(c1, state.img1Canvas, lm3dState.lm1, false);
+    }
+    if (FaceSeg && c2 && state.img2) {
+      FaceSeg.renderLandmarks3DOverlay(c2, state.img2.img, lm3dState.lm2, lm3dState.flipX);
+    }
+  }
+
+  function updateLm3dCalc() {
+    const poseBanner = document.getElementById('lmPoseBanner');
+    const resBanner = document.getElementById('lmResultBanner');
+    const btnSuggest = document.getElementById('btnLmFlipSuggest');
+    const btnApply = /** @type {HTMLButtonElement | null} */ (document.getElementById('btnLmApply'));
+    const chkFlip = /** @type {HTMLInputElement | null} */ (document.getElementById('chkLmFlipX'));
+    if (chkFlip) chkFlip.checked = lm3dState.flipX;
+
+    const lm1 = lm3dState.lm1;
+    const lm2 = lm3dState.lm2;
+    if (!FaceSeg || !state.img1Canvas || !state.img2 || !lm1 || !lm2 || !lm1.hasFace || !lm2.hasFace) {
+      lm3dState.calcResult = null;
+      if (btnSuggest) btnSuggest.style.display = 'none';
+      if (poseBanner) {
+        poseBanner.className = 'fd-summary-line';
+        poseBanner.textContent =
+          lm1 && lm2 && (!lm1.hasFace || !lm2.hasFace)
+            ? 'Rosto não detectado em uma das imagens. Use 🎯 Alinhar Olhos ou ajuste manual.'
+            : 'Aguardando análise de pose 3D...';
+      }
+      if (resBanner) resBanner.textContent = 'Escala • Rotação • Translação';
+      if (btnApply) btnApply.disabled = true;
+      return;
+    }
+
+    const res = FaceSeg.computeLandmark3DAlignTransform(
+      lm1,
+      lm2,
+      state.img2.width,
+      state.img2.height,
+      state.img1Canvas.width,
+      state.img1Canvas.height,
+      { flipX: lm3dState.flipX }
+    );
+    lm3dState.calcResult = res;
+
+    if (poseBanner) {
+      poseBanner.className = `fd-summary-line lm-pose-${res.compatibility}`;
+      poseBanner.textContent = res.compatMessage;
+    }
+    if (btnSuggest) {
+      btnSuggest.style.display = res.suggestFlipX ? '' : 'none';
+    }
+    if (resBanner) {
+      resBanner.textContent = `Escala: ${Math.round(res.scale * 100)}% • Rotação: ${res.rotation > 0 ? '+' : ''}${res.rotation.toFixed(1)}° • Pos: (${res.x}, ${res.y})${res.flipX ? ' • ⇆ Flip X' : ''}`;
+    }
+    if (btnApply) btnApply.disabled = false;
+  }
+
+  async function runLm3dAnalysis() {
+    if (!FaceSeg || !state.img1Canvas || !state.img2) return;
+    const token = ++lm3dState.runToken;
+    const btnApply = /** @type {HTMLButtonElement | null} */ (document.getElementById('btnLmApply'));
+    if (btnApply) btnApply.disabled = true;
+    setLm3dOverlay(true, 'Analisando landmarks 3D na imagem1...', false);
+
+    try {
+      const lm1 = await FaceSeg.detectFaceLandmarks3D(state.img1Canvas, (msg) => {
+        if (token === lm3dState.runToken && lm3dState.open) setLm3dOverlay(true, `imagem1: ${msg}`, false);
+      });
+      if (token !== lm3dState.runToken || !lm3dState.open) return;
+
+      setLm3dOverlay(true, 'Analisando landmarks 3D na imagem2...', false);
+      const lm2 = await FaceSeg.detectFaceLandmarks3D(state.img2.img, (msg) => {
+        if (token === lm3dState.runToken && lm3dState.open) setLm3dOverlay(true, `imagem2: ${msg}`, false);
+      });
+      if (token !== lm3dState.runToken || !lm3dState.open) return;
+
+      lm3dState.lm1 = lm1;
+      lm3dState.lm2 = lm2;
+      lm3dState.lm1ForCanvas = state.img1Canvas;
+      lm3dState.lm2ForImg = state.img2;
+      setLm3dOverlay(false, '', false);
+      updateLm3dStatsAndPreview();
+      updateLm3dCalc();
+    } catch (err) {
+      if (token !== lm3dState.runToken || !lm3dState.open) return;
+      const errMsg =
+        'Não foi possível carregar Face Landmarker 3D. Verifique sua conexão e clique em "Reanalisar".';
+      setLm3dOverlay(true, errMsg, true);
+      const resBanner = document.getElementById('lmResultBanner');
+      if (resBanner) resBanner.textContent = (err && err.message) ? `Erro: ${err.message}` : errMsg;
+      if (btnApply) btnApply.disabled = true;
+    }
+  }
+
+  function openLm3dModal() {
+    if (!state.img1Canvas || !state.img2) {
+      showToast('Carregue imagem1 e imagem2 antes de alinhar por Landmarks 3D.', true);
+      return;
+    }
+    if (!FaceSeg) {
+      showToast('Módulo de Landmarks 3D indisponível.', true);
+      return;
+    }
+    lm3dState.open = true;
+    lm3dState.flipX = !!state.img2Transform.flipX;
+    modalLandmarks3D?.classList.add('open');
+
+    if (
+      lm3dState.lm1 &&
+      lm3dState.lm2 &&
+      lm3dState.lm1ForCanvas === state.img1Canvas &&
+      lm3dState.lm2ForImg === state.img2
+    ) {
+      setLm3dOverlay(false, '', false);
+      updateLm3dStatsAndPreview();
+      updateLm3dCalc();
+    } else {
+      runLm3dAnalysis();
+    }
+  }
+
+  function closeLm3dModal() {
+    lm3dState.open = false;
+    modalLandmarks3D?.classList.remove('open');
+    clearLm3dCache();
+  }
+
+  function applyLm3dTransform() {
+    if (!lm3dState.calcResult || !state.img2) return;
+    const { scale, rotation, x, y, flipX } = lm3dState.calcResult;
+    state.img2Transform = { x, y, scale, rotation, flipX };
+    state.step2View = 'align';
+    recomputeStep2Outputs();
+    closeLm3dModal();
+    syncAllUI();
+    scheduleAutoSaveProject(500);
+    showToast(
+      `🧬 Landmarks 3D aplicados! Escala ${Math.round(scale * 100)}% • Rot ${rotation.toFixed(1)}°${flipX ? ' • ⇆ Flip X' : ''}`
+    );
+  }
+
+  function initLm3dModal() {
+    const btnClose = document.getElementById('btnCloseLm3d');
+    const btnCancel = document.getElementById('btnLmCancel');
+    const btnRetry = document.getElementById('btnLmRetry');
+    const btnApply = document.getElementById('btnLmApply');
+    const chkFlip = /** @type {HTMLInputElement | null} */ (document.getElementById('chkLmFlipX'));
+    const btnSuggest = document.getElementById('btnLmFlipSuggest');
+
+    btnClose?.addEventListener('click', closeLm3dModal);
+    btnCancel?.addEventListener('click', closeLm3dModal);
+    modalLandmarks3D?.addEventListener('click', (e) => {
+      if (e.target === modalLandmarks3D) closeLm3dModal();
+    });
+
+    btnRetry?.addEventListener('click', () => {
+      lm3dState.lm1 = null;
+      lm3dState.lm2 = null;
+      runLm3dAnalysis();
+    });
+
+    btnApply?.addEventListener('click', applyLm3dTransform);
+
+    chkFlip?.addEventListener('change', () => {
+      lm3dState.flipX = !!chkFlip.checked;
+      updateLm3dStatsAndPreview();
+      updateLm3dCalc();
+    });
+
+    btnSuggest?.addEventListener('click', () => {
+      lm3dState.flipX = true;
+      updateLm3dStatsAndPreview();
+      updateLm3dCalc();
     });
   }
 
@@ -5588,11 +7155,11 @@
       const tag = (e.target && /** @type {HTMLElement} */ (e.target).tagName) || '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
-      if (state.activeStep === 2) {
-        if (e.code === 'KeyF' && !state.flickerActive) {
-          state.flickerActive = true;
-          syncViewportScene();
-        } else if (e.key === '[') {
+      if (e.code === 'KeyF' && !state.flickerActive && (state.activeStep === 2 || state.activeStep === 5 || state.activeStep === 5.5 || state.activeStep === 6)) {
+        state.flickerActive = true;
+        syncViewportScene();
+      } else if (state.activeStep === 2) {
+        if (e.key === '[') {
           state.img2Transform.rotation =
             Math.round(((state.img2Transform.rotation || 0) - 1) * 10) / 10;
           recomputeStep2Outputs();
@@ -5768,6 +7335,7 @@
 
       const thumbSrc =
         state.imgPostCanvas ||
+        state.imgDetailsCanvas ||
         state.imgFinalCanvas ||
         state.imgMergeCanvas ||
         state.face1Canvas ||
@@ -5780,7 +7348,7 @@
       const imgRefinedBytes = state.imgRefined
         ? await loadedToStoredBytesCached(state.imgRefined)
         : null;
-      const finalTarget = state.imgPostCanvas || state.imgFinalCanvas;
+      const finalTarget = state.imgPostCanvas || state.imgDetailsCanvas || state.imgFinalCanvas;
       const finalBytes =
         finalTarget && !(silent && isLowMemMobile())
           ? await Storage.canvasToStoredBytes(
@@ -5824,6 +7392,7 @@
           refinedTransform: { ...state.refinedTransform },
           refinedOnionOpacity: state.refinedOnionOpacity,
           finalMerge: { ...state.finalMerge },
+          detailPolish: { ...state.detailPolish },
           skinPost: { ...state.skinPost },
           skinSamplesFace: state.skinSamplesFace.slice(),
           skinSamplesBody: state.skinSamplesBody.slice(),
@@ -5992,19 +7561,20 @@
       }
 
       if (m.finalMerge) state.finalMerge = { ...state.finalMerge, ...m.finalMerge };
+      if (m.detailPolish) state.detailPolish = { ...state.detailPolish, ...m.detailPolish };
       if (m.skinPost) state.skinPost = { ...state.skinPost, ...m.skinPost };
       state.skinSamplesFace = Array.isArray(m.skinSamplesFace) ? m.skinSamplesFace : [];
       state.skinSamplesBody = Array.isArray(m.skinSamplesBody) ? m.skinSamplesBody : [];
 
-      /** @type {1 | 2 | 3 | 4 | 5 | 6} */
+      /** @type {1 | 2 | 3 | 4 | 5 | 5.5 | 6} */
       const savedStep =
-        metaRecord.activeStep >= 1 && metaRecord.activeStep <= 6
-          ? /** @type {1|2|3|4|5|6} */ (metaRecord.activeStep)
+        metaRecord.activeStep === 5.5 || (metaRecord.activeStep >= 1 && metaRecord.activeStep <= 6)
+          ? /** @type {1|2|3|4|5|5.5|6} */ (metaRecord.activeStep)
           : 1;
-      /** @type {1 | 2 | 3 | 4 | 5 | 6} */
+      /** @type {1 | 2 | 3 | 4 | 5 | 5.5 | 6} */
       const targetStep =
         opts.maxStep && opts.maxStep >= 1 && opts.maxStep <= 6
-          ? /** @type {1|2|3|4|5|6} */ (Math.min(savedStep, opts.maxStep))
+          ? /** @type {1|2|3|4|5|5.5|6} */ (Math.min(savedStep, opts.maxStep))
           : savedStep;
       state.activeStep = targetStep;
       recomputeStep1Outputs(targetStep >= 3, true);
@@ -6431,7 +8001,11 @@
   function clearActiveProjectMemory() {
     viewport.cancelActiveStroke();
     clearFaceDetectCache();
+    clearPropMatchCache();
+    clearLm3dCache();
     state.activeStep = 1;
+    state.step1Tool = 'cut';
+    state.step3Tool = 'cut';
     state.img1 = null;
     state.img1DensityInfo = null;
     state.img2DensityResult = null;
@@ -6448,7 +8022,7 @@
     setStateCanvas('mask1OverlayCanvas', null);
 
     state.img2 = null;
-    state.img2Transform = { x: 0, y: 0, scale: 1, rotation: 0 };
+    state.img2Transform = { x: 0, y: 0, scale: 1, rotation: 0, flipX: false };
     setStateCanvas('img2AlignedCanvas', null);
     setStateCanvas('face2Canvas', null);
 
@@ -6479,6 +8053,22 @@
     };
     setStateCanvas('imgFinalUnblendedCanvas', null);
     setStateCanvas('imgFinalCanvas', null);
+
+    state.detailPolish = {
+      enabled: true,
+      grainStrength: 0,
+      sharpnessAdjust: 0,
+      relightStrength: 0,
+      relightBias: 0,
+      ambientCastStrength: 0,
+      featherPx: 16,
+    };
+    state.detailMetrics = null;
+    setStateCanvas('imgDetailsCanvas', null);
+    state.restoreOrigMask = null;
+    state.prevRestoreOrigMask = null;
+    state.step55View = 'details';
+    state.step55Tool = 'pan';
 
     state.skinSamplesFace = [];
     state.skinSamplesBody = [];
@@ -6663,6 +8253,8 @@
   initDataFolderControl();
   initAutoSelectModal();
   initFaceDetectModal();
+  initPropMatchModal();
+  initLm3dModal();
   initEyeCalibrateModal();
 
   (async () => {

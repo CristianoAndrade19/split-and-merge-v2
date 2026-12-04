@@ -183,6 +183,8 @@
         </div>
       </div>
 
+      <div class="fd-multiface-bar" id="fdMultiFaceBar" style="display:none"></div>
+
       <div class="fd-mode-grid" id="fdModeGrid">
         <button type="button" class="fd-mode-btn" data-fd-mode="face">
           <span class="fd-mode-title">😊 Só Rosto</span>
@@ -217,14 +219,43 @@
 
         <div class="fd-slider-row" id="fdShoulderRow" style="display:none">
           <div class="control-row">
-            <span class="control-label">Alcance nos ombros</span>
+            <span class="control-label">Alcance nos ombros / braços</span>
             <span class="control-val" id="valFdShoulder">70%</span>
           </div>
-          <input type="range" id="rngFdShoulder" min="30" max="120" step="5" value="70">
+          <input type="range" id="rngFdShoulder" min="30" max="180" step="5" value="70">
           <label class="checkbox-row" style="margin-top:4px">
             <input type="checkbox" id="chkFdCollar" checked>
             <span>Incluir gola / parte superior da roupa nos ombros</span>
           </label>
+        </div>
+
+        <div class="fd-chest-box" id="fdChestBox">
+          <button type="button" class="btn btn-sm fd-toggle-btn" id="btnFdExcludeChest" aria-pressed="false" title="Protege a região central dos seios/tórax mesmo descendo a seleção pelos ombros e braços">
+            🛡️ Não selecionar seios / tórax: OFF
+          </button>
+          <div class="fd-chest-sliders" id="fdChestSliders" style="display:none">
+            <div class="fd-slider-row">
+              <div class="control-row">
+                <span class="control-label">Altura do corte (acima dos seios)</span>
+                <span class="control-val" id="valFdChestTop">50%</span>
+              </div>
+              <input type="range" id="rngFdChestTop" min="20" max="120" step="2" value="50">
+            </div>
+            <div class="fd-slider-row">
+              <div class="control-row">
+                <span class="control-label">Largura da proteção (libera braços)</span>
+                <span class="control-val" id="valFdChestWidth">90%</span>
+              </div>
+              <input type="range" id="rngFdChestWidth" min="40" max="150" step="4" value="90">
+            </div>
+            <div class="fd-slider-row">
+              <div class="control-row">
+                <span class="control-label">Inclinação do tronco (ajuste fino)</span>
+                <span class="control-val" id="valFdTilt">Auto 0°</span>
+              </div>
+              <input type="range" id="rngFdTiltOffset" min="-60" max="60" step="1" value="0">
+            </div>
+          </div>
         </div>
       </div>
 
@@ -292,6 +323,164 @@
     </div>
   </div>
 
+  <!-- Modal: Proporção IA — Cabeça & Ombros (Etapa 2) -->
+  <div class="modal-backdrop" id="modalPropMatch">
+    <div class="modal-box fd-modal-box" style="max-width: 600px;">
+      <div class="modal-header">
+        <div class="modal-title">📐 Proporção IA — Cabeça &amp; Ombros (img2 → img1)</div>
+        <button class="btn-close" id="btnClosePropMatch" title="Fechar">✕</button>
+      </div>
+
+      <div class="pm-stage-wrap">
+        <div class="pm-preview-grid">
+          <div class="pm-card">
+            <div class="eye-calib-title">
+              <span>1. imagem1 (Base)</span>
+              <span class="badge cyan" id="badgePropImg1">Medindo...</span>
+            </div>
+            <div class="pm-canvas-wrap">
+              <canvas id="canvasPropImg1"></canvas>
+            </div>
+            <div class="eye-stats" id="statsPropImg1">Cabeça: — • Ombros: —</div>
+          </div>
+
+          <div class="pm-card">
+            <div class="eye-calib-title">
+              <span>2. imagem2 (Referência)</span>
+              <span class="badge amber" id="badgePropImg2">Medindo...</span>
+            </div>
+            <div class="pm-canvas-wrap">
+              <canvas id="canvasPropImg2"></canvas>
+            </div>
+            <div class="eye-stats" id="statsPropImg2">Cabeça: — • Ombros: —</div>
+          </div>
+        </div>
+
+        <div class="fd-status-overlay" id="pmStatusOverlay">
+          <div class="fd-spinner" id="pmSpinner"></div>
+          <span id="pmStatusText">Analisando proporções IA...</span>
+        </div>
+      </div>
+
+      <div class="fd-mode-grid" id="pmMetricGrid">
+        <button type="button" class="fd-mode-btn" data-pm-metric="head">
+          <span class="fd-mode-title">👤 Só Cabeça</span>
+          <span class="fd-mode-sub">Rosto e crânio</span>
+        </button>
+        <button type="button" class="fd-mode-btn active" data-pm-metric="balanced">
+          <span class="fd-mode-title">⚖️ Equilibrado</span>
+          <span class="fd-mode-sub">65% Cabeça + 35% Ombros</span>
+        </button>
+        <button type="button" class="fd-mode-btn" data-pm-metric="shoulders">
+          <span class="fd-mode-title">🧍 Só Ombros</span>
+          <span class="fd-mode-sub">Largura dos ombros</span>
+        </button>
+      </div>
+
+      <div class="fd-controls">
+        <div class="pm-checkboxes">
+          <label class="checkbox-row">
+            <input type="checkbox" id="chkPmAlignPos" checked>
+            <span>Alinhar posição da cabeça</span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="chkPmAlignRot" checked>
+            <span>Igualar inclinação do tronco</span>
+          </label>
+        </div>
+
+        <div class="fd-slider-row">
+          <div class="control-row">
+            <span class="control-label">Ajuste fino de escala</span>
+            <span class="control-val" id="valPmBias">0%</span>
+          </div>
+          <input type="range" id="rngPmBias" min="-25" max="25" step="1" value="0">
+        </div>
+      </div>
+
+      <div class="fd-summary-line" id="pmResultBanner">
+        Aguardando medição das imagens 1 e 2...
+      </div>
+
+      <div class="btn-row" style="margin-top:2px">
+        <button class="btn btn-ghost btn-sm" id="btnPmCancel">Cancelar</button>
+        <button class="btn btn-sm" id="btnPmRetry" title="Medir novamente com MediaPipe">🔄 Reanalisar</button>
+        <button class="btn btn-emerald btn-sm" style="flex:1" id="btnPmApply" disabled>
+          ✨ Aplicar na imagem2
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Alinhar por Landmarks 3D (MediaPipe Face Landmarker) -->
+  <div class="modal-backdrop" id="modalLandmarks3D">
+    <div class="modal-box fd-modal-box" style="max-width: 600px;">
+      <div class="modal-header">
+        <div class="modal-title">🧬 Alinhar por Landmarks 3D (MediaPipe)</div>
+        <button class="btn-close" id="btnCloseLm3d" title="Fechar">✕</button>
+      </div>
+
+      <div class="pm-stage-wrap">
+        <div class="pm-preview-grid">
+          <div class="pm-card">
+            <div class="eye-calib-title">
+              <span>1. imagem1 (Base)</span>
+              <span class="badge cyan" id="badgeLmImg1">Analisando...</span>
+            </div>
+            <div class="pm-canvas-wrap">
+              <canvas id="canvasLmImg1"></canvas>
+            </div>
+            <div class="eye-stats" id="statsLmImg1">Yaw/Pitch/Roll: —</div>
+          </div>
+
+          <div class="pm-card">
+            <div class="eye-calib-title">
+              <span>2. imagem2 (Referência)</span>
+              <span class="badge amber" id="badgeLmImg2">Analisando...</span>
+            </div>
+            <div class="pm-canvas-wrap">
+              <canvas id="canvasLmImg2"></canvas>
+            </div>
+            <div class="eye-stats" id="statsLmImg2">Yaw/Pitch/Roll: —</div>
+          </div>
+        </div>
+
+        <div class="fd-status-overlay" id="pmLmOverlay">
+          <div class="fd-spinner" id="pmLmSpinner"></div>
+          <span id="pmLmStatusText">Detectando landmarks 3D...</span>
+        </div>
+      </div>
+
+      <div class="fd-summary-line" id="lmPoseBanner">
+        Aguardando análise de pose 3D...
+      </div>
+
+      <div class="fd-controls" style="gap:5px">
+        <label class="checkbox-row" style="justify-content:space-between">
+          <span style="display:flex;align-items:center;gap:6px">
+            <input type="checkbox" id="chkLmFlipX">
+            <span>Espelhar imagem2 horizontalmente (Flip X)</span>
+          </span>
+          <button type="button" class="btn btn-xs btn-amber" id="btnLmFlipSuggest" style="display:none">
+            ⇆ Espelhar img2 (melhora ângulo!)
+          </button>
+        </label>
+      </div>
+
+      <div class="fd-summary-line" id="lmResultBanner">
+        Escala • Rotação • Translação
+      </div>
+
+      <div class="btn-row" style="margin-top:2px">
+        <button class="btn btn-ghost btn-sm" id="btnLmCancel">Cancelar</button>
+        <button class="btn btn-sm" id="btnLmRetry" title="Reanalisar landmarks 3D">🔄 Reanalisar</button>
+        <button class="btn btn-emerald btn-sm" style="flex:1" id="btnLmApply" disabled>
+          ✨ Aplicar Alinhamento 3D
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Container -->
   <div class="toast-container" id="toastContainer"></div>
 
@@ -300,6 +489,7 @@
   <script defer src="js/imageOps.js"></script>
   <script defer src="js/seamMerge.js"></script>
   <script defer src="js/skinMatch.js"></script>
+  <script defer src="js/detailPolish.js"></script>
   <script defer src="js/viewport.js"></script>
   <script defer src="js/prompts.js"></script>
   <script defer src="js/storage.js"></script>

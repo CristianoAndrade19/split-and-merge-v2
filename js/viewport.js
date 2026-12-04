@@ -15,7 +15,10 @@
      *   onTransformChange?: (tx: number, ty: number, scale: number, rotation?: number, isDragging?: boolean) => void,
      *   onZoomChange?: (zoom: number) => void,
      *   onCompareChange?: (splitRatio: number) => void,
-     *   onEmptyClick?: () => void
+     *   onEmptyClick?: () => void,
+     *   onBrushStart?: (pt: Point) => void,
+     *   onBrushMove?: (p0: Point, p1: Point) => void,
+     *   onBrushEnd?: () => void
      * }} callbacks
      */
     constructor(canvas, callbacks = {}) {
@@ -32,7 +35,7 @@
       this.panX = 0;
       this.panY = 0;
 
-      /** @type {'cut' | 'align' | 'pan' | 'compare' | 'sample' | 'view'} */
+      /** @type {'cut' | 'align' | 'pan' | 'compare' | 'sample' | 'brush' | 'view'} */
       this.mode = 'cut';
       this.spacePressed = false;
 
@@ -68,7 +71,7 @@
 
       // Active pointer interaction state
       this.isPointerDown = false;
-      /** @type {'none' | 'pan' | 'pinch' | 'empty-tap' | 'stroke' | 'align-move' | 'align-scale' | 'align-rotate' | 'compare'} */
+      /** @type {'none' | 'pan' | 'pinch' | 'empty-tap' | 'stroke' | 'brush' | 'align-move' | 'align-scale' | 'align-rotate' | 'compare'} */
       this.dragAction = 'none';
       this.pointerId = -1;
       this.dragStartScreen = { x: 0, y: 0 };
@@ -106,6 +109,14 @@
       this.alignStartDist = 1;
       this.alignStartAngle = 0;
 
+      // Interactive mask/restore brush state
+      this.brushRadiusImg = 28;
+      this.brushColor = '#22d3ee';
+      /** @type {Point | null} */
+      this.brushCursorImg = null;
+      /** @type {Point | null} */
+      this._lastBrushImg = null;
+
       this._checkerPattern = null;
       this._gridPattern = null;
       this._renderQueued = false;
@@ -130,6 +141,20 @@
         this.loupeSize = Math.max(96, Math.min(180, Number(opts.loupeSize) || 132));
       }
       this._notifyStrokeState();
+      this.requestRender();
+    }
+
+    /**
+     * Updates interactive brush radius (in image pixels) and overlay ring color.
+     * @param {{ radiusPx?: number, color?: string }} [opts]
+     */
+    setBrushOptions(opts = {}) {
+      if (opts.radiusPx !== undefined) {
+        this.brushRadiusImg = Math.max(3, Math.min(220, Number(opts.radiusPx) || 28));
+      }
+      if (opts.color) {
+        this.brushColor = opts.color;
+      }
       this.requestRender();
     }
 
@@ -492,7 +517,14 @@
 
         // 2-finger pinch-to-zoom + simultaneous pan in ANY mode!
         if (this.activePointers.size === 2) {
-          if (this.dragAction === 'stroke') {
+          if (this.dragAction === 'brush') {
+            if (this.callbacks.onBrushEnd) {
+              this.callbacks.onBrushEnd();
+            }
+            this._lastBrushImg = null;
+            this._lastPrecisionScreen = null;
+            this.precisionCursorImg = null;
+          } else if (this.dragAction === 'stroke') {
             if (this.precisionMode && this.strokePts.length > 0) {
               // In precision mode, keep in-progress points paused so user can pinch-zoom and resume!
               this.strokePaused = true;
@@ -604,6 +636,21 @@
           return;
         }
 
+        if (this.mode === 'brush') {
+          this.dragAction = 'brush';
+          const imgPt = this.screenToImage(pos.x, pos.y);
+          this._lastBrushImg = { ...imgPt };
+          this.brushCursorImg = { ...imgPt };
+          if (this.precisionMode) {
+            this.precisionCursorImg = { ...imgPt };
+            this._lastPrecisionScreen = { x: pos.x, y: pos.y };
+          }
+          if (this.callbacks.onBrushStart) this.callbacks.onBrushStart(imgPt);
+          if (this.callbacks.onBrushMove) this.callbacks.onBrushMove(imgPt, imgPt);
+          this.requestRender();
+          return;
+        }
+
         if (this.mode === 'cut') {
           this.dragAction = 'stroke';
           if (this.precisionMode) {
@@ -669,6 +716,10 @@
         }
 
         if (!this.isPointerDown || e.pointerId !== this.pointerId || this.waitAllPointersUp) {
+          if (this.mode === 'brush' && e.pointerType !== 'touch') {
+            this.brushCursorImg = this.screenToImage(pos.x, pos.y);
+            this.requestRender();
+          }
           if (e.pointerType !== 'touch') {
             this._updateHoverCursor(pos.x, pos.y);
           }
@@ -742,6 +793,34 @@
               true
             );
           }
+          return;
+        }
+
+        if (this.dragAction === 'brush') {
+          let imgPt;
+          if (this.precisionMode && this._lastPrecisionScreen && this.precisionCursorImg) {
+            const dx = pos.x - this._lastPrecisionScreen.x;
+            const dy = pos.y - this._lastPrecisionScreen.y;
+            this._lastPrecisionScreen = { x: pos.x, y: pos.y };
+            this.precisionCursorImg.x = Math.max(
+              0,
+              Math.min(this.docW, this.precisionCursorImg.x + (dx * this.precisionSensitivity) / this.zoom)
+            );
+            this.precisionCursorImg.y = Math.max(
+              0,
+              Math.min(this.docH, this.precisionCursorImg.y + (dy * this.precisionSensitivity) / this.zoom)
+            );
+            imgPt = { x: this.precisionCursorImg.x, y: this.precisionCursorImg.y };
+          } else {
+            imgPt = this.screenToImage(pos.x, pos.y);
+          }
+          this.brushCursorImg = { ...imgPt };
+          const prev = this._lastBrushImg || imgPt;
+          if (this.callbacks.onBrushMove) {
+            this.callbacks.onBrushMove(prev, imgPt);
+          }
+          this._lastBrushImg = { ...imgPt };
+          this.requestRender();
           return;
         }
 
@@ -825,6 +904,13 @@
           const moved = Math.hypot(pos.x - this.dragStartScreen.x, pos.y - this.dragStartScreen.y);
           if (moved < 14 && this.callbacks.onEmptyClick) {
             this.callbacks.onEmptyClick();
+          }
+        } else if (this.dragAction === 'brush') {
+          this._lastBrushImg = null;
+          this._lastPrecisionScreen = null;
+          this.precisionCursorImg = null;
+          if (this.callbacks.onBrushEnd) {
+            this.callbacks.onBrushEnd();
           }
         } else if (this.dragAction === 'stroke') {
           const movedScreen = Math.hypot(
@@ -958,6 +1044,10 @@
         this.canvas.style.cursor = 'grab';
         return;
       }
+      if (this.mode === 'brush') {
+        this.canvas.style.cursor = 'crosshair';
+        return;
+      }
       if (this.mode === 'align') {
         if (this._hitTestAlignRotate(sx, sy)) {
           this.canvas.style.cursor = 'grab';
@@ -986,6 +1076,10 @@
       }
       if (this.spacePressed || this.mode === 'pan') {
         this.canvas.style.cursor = 'grab';
+        return;
+      }
+      if (this.mode === 'brush') {
+        this.canvas.style.cursor = 'crosshair';
         return;
       }
       if (this.mode === 'cut' || this.mode === 'sample') {
@@ -1159,11 +1253,28 @@
         this._drawActiveStroke(ctx);
       }
 
+      if (this.mode === 'brush' && this.brushCursorImg) {
+        const spB = this.imageToScreen(this.brushCursorImg.x, this.brushCursorImg.y);
+        const radScr = Math.max(3, this.brushRadiusImg * this.zoom);
+        ctx.save();
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.75)';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(spB.x, spB.y, radScr, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.strokeStyle = this.brushColor || '#22d3ee';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(spB.x, spB.y, radScr, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
       if (
-        this.mode === 'cut' &&
         this.precisionMode &&
         this.precisionCursorImg &&
-        (this.dragAction === 'stroke' || this.strokePaused)
+        ((this.mode === 'cut' && (this.dragAction === 'stroke' || this.strokePaused)) ||
+          (this.mode === 'brush' && this.dragAction === 'brush'))
       ) {
         this._drawPrecisionLoupe(ctx, vw, vh);
       }
@@ -1773,6 +1884,15 @@
       ctx.beginPath();
       ctx.arc(lx, ly, 2, 0, Math.PI * 2);
       ctx.fill();
+
+      if (this.mode === 'brush') {
+        const radLoupe = Math.max(3, this.brushRadiusImg * loupeScale);
+        ctx.strokeStyle = this.brushColor || '#22d3ee';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(lx, ly, radLoupe, 0, Math.PI * 2);
+        ctx.stroke();
+      }
 
       ctx.restore(); // end circular clip
 

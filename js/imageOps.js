@@ -282,6 +282,7 @@
     const tx = transform ? transform.x : 0;
     const ty = transform ? transform.y : 0;
     const rotation = transform && Number.isFinite(transform.rotation) ? transform.rotation : 0;
+    const flipX = Boolean(transform && transform.flipX);
 
     const drawW = srcW * fitScale * scale;
     const drawH = srcH * fitScale * scale;
@@ -298,6 +299,7 @@
       drawW,
       drawH,
       rotation,
+      flipX,
     };
   }
 
@@ -354,10 +356,15 @@
         }
       }
 
-      if (placement.rotation) {
+      if (placement.rotation || placement.flipX) {
         ctx.save();
         ctx.translate(placement.cx, placement.cy);
-        ctx.rotate((placement.rotation * Math.PI) / 180);
+        if (placement.rotation) {
+          ctx.rotate((placement.rotation * Math.PI) / 180);
+        }
+        if (placement.flipX) {
+          ctx.scale(-1, 1);
+        }
         ctx.drawImage(
           drawSource,
           -placement.drawW * 0.5,

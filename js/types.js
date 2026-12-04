@@ -5,7 +5,7 @@
  *
  * @typedef {{ x: number, y: number, w: number, h: number }} RectBox
  *
- * @typedef {{ x: number, y: number, scale: number, rotation?: number }} LayerTransform
+ * @typedef {{ x: number, y: number, scale: number, rotation?: number, flipX?: boolean }} LayerTransform
  *
  * @typedef {{
  *   type: 'border-cut' | 'lasso' | 'auto-face',
@@ -72,10 +72,20 @@
  * }} AppSettings
  *
  * @typedef {{
+ *   enabled: boolean,
+ *   grainStrength: number,
+ *   sharpnessAdjust: number,
+ *   relightStrength: number,
+ *   relightBias: number,
+ *   ambientCastStrength: number,
+ *   featherPx: number
+ * }} DetailPolishOptions
+ *
+ * @typedef {{
  *   id: string,
  *   name: string,
  *   status: 'in_progress' | 'completed',
- *   activeStep: 1 | 2 | 3 | 4 | 5 | 6,
+ *   activeStep: 1 | 2 | 3 | 4 | 5 | 5.5 | 6,
  *   createdAt: number,
  *   updatedAt: number,
  *   width: number,

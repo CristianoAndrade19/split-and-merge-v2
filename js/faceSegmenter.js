@@ -25,13 +25,19 @@
   const MODEL_URL =
     'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite';
 
+  const LANDMARK_MODEL_URL =
+    'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+
   const DEFAULT_LABELS = ['background', 'hair', 'body-skin', 'face-skin', 'clothes', 'others'];
 
-  /** @type {{ ImageSegmenter: any, fileset: any } | null} */
+  /** @type {{ ImageSegmenter: any, FaceLandmarker: any, fileset: any } | null} */
   let _cachedVision = null;
 
   /** @type {((canvas: HTMLCanvasElement, onProgress?: (msg: string) => void) => Promise<any>) | null} */
   let _customRunner = null;
+
+  /** @type {((source: HTMLCanvasElement | HTMLImageElement, onProgress?: (msg: string) => void) => Promise<any>) | null} */
+  let _customLandmarkRunner = null;
 
   /**
    * Registers a custom test/mock category runner (used exclusively by automated browser tests).
@@ -40,6 +46,15 @@
    */
   function _setCustomRunner(fn) {
     _customRunner = typeof fn === 'function' ? fn : null;
+  }
+
+  /**
+   * Registers a custom test/mock 3D face landmark runner (used by automated tests).
+   * Pass null to restore real MediaPipe FaceLandmarker execution.
+   * @param {((source: HTMLCanvasElement | HTMLImageElement, onProgress?: (msg: string) => void) => Promise<any>) | null} fn
+   */
+  function _setCustomLandmarkRunner(fn) {
+    _customLandmarkRunner = typeof fn === 'function' ? fn : null;
   }
 
   /**
@@ -63,11 +78,12 @@
         const mod = await import(src.esm);
         const FilesetResolver = mod.FilesetResolver || (mod.default && mod.default.FilesetResolver);
         const ImageSegmenter = mod.ImageSegmenter || (mod.default && mod.default.ImageSegmenter);
+        const FaceLandmarker = mod.FaceLandmarker || (mod.default && mod.default.FaceLandmarker);
         if (!FilesetResolver || !ImageSegmenter) {
           throw new Error('Pacote MediaPipe Tasks Vision inválido.');
         }
         const fileset = await FilesetResolver.forVisionTasks(src.wasm);
-        _cachedVision = { ImageSegmenter, fileset };
+        _cachedVision = { ImageSegmenter, FaceLandmarker, fileset };
         return _cachedVision;
       } catch (err) {
         lastErr = err;
@@ -78,21 +94,23 @@
   }
 
   /**
-   * Runs MediaPipe Selfie Multiclass segmentation on a compact copy of sourceCanvas,
+   * Runs MediaPipe Selfie Multiclass segmentation on a compact copy of sourceCanvas or HTMLImageElement,
    * extracts a plain Uint8Array category map (0..5), and IMMEDIATELY closes the TFLite segmenter
    * & WASM mask handles so iPhone Safari / WebKit reclaims all GPU/WASM memory at once.
    *
-   * @param {HTMLCanvasElement} sourceCanvas
+   * @param {HTMLCanvasElement | HTMLImageElement} source
    * @param {(msg: string) => void} [onProgress]
    * @returns {Promise<{ categories: Uint8Array, width: number, height: number, labels: string[] }>}
    */
-  async function segmentImageCategories(sourceCanvas, onProgress) {
-    if (!sourceCanvas || sourceCanvas.width < 2 || sourceCanvas.height < 2) {
+  async function segmentImageCategories(source, onProgress) {
+    const srcW = source ? (/** @type {HTMLImageElement} */ (source).naturalWidth || source.width || 0) : 0;
+    const srcH = source ? (/** @type {HTMLImageElement} */ (source).naturalHeight || source.height || 0) : 0;
+    if (!source || srcW < 2 || srcH < 2) {
       throw new Error('Imagem inválida para detecção.');
     }
 
     if (_customRunner) {
-      return await _customRunner(sourceCanvas, onProgress);
+      return await _customRunner(/** @type {HTMLCanvasElement} */ (source), onProgress);
     }
 
     const { ImageSegmenter, fileset } = await loadVisionBackend(onProgress);
@@ -128,8 +146,6 @@
 
       // Cap input image to 512px max edge: Selfie Multiclass natively runs at 256x256,
       // so 512px preserves crisp aspect ratio while using minimal WebGL/RAM memory.
-      const srcW = sourceCanvas.width;
-      const srcH = sourceCanvas.height;
       const maxEdge = 512;
       const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
       const runW = Math.max(16, Math.round(srcW * scale));
@@ -142,7 +158,7 @@
       if (tCtx) {
         tCtx.imageSmoothingEnabled = true;
         tCtx.imageSmoothingQuality = 'high';
-        tCtx.drawImage(sourceCanvas, 0, 0, runW, runH);
+        tCtx.drawImage(source, 0, 0, runW, runH);
       }
 
       if (onProgress) {
@@ -314,6 +330,90 @@
       maxX: bestMaxX,
       maxY: bestMaxY,
     };
+  }
+
+  /**
+   * Extracts ALL valid 4-connected face components (sorted largest-first, up to 8 faces)
+   * so multi-person photos let the user choose which person to isolate.
+   *
+   * @param {Uint8Array} categories
+   * @param {number} W
+   * @param {number} H
+   * @param {number} faceClassId
+   * @param {number} [minPixels]
+   */
+  function extractAllFaceComponents(categories, W, H, faceClassId, minPixels) {
+    const n = W * H;
+    const minPx = minPixels ?? Math.max(12, Math.floor(n * 0.001));
+    const visited = new Uint8Array(n);
+    const queue = new Int32Array(n);
+    const results = [];
+
+    for (let y0 = 0; y0 < H; y0++) {
+      for (let x0 = 0; x0 < W; x0++) {
+        const start = y0 * W + x0;
+        if (visited[start] || categories[start] !== faceClassId) continue;
+
+        let head = 0;
+        let tail = 0;
+        queue[tail++] = start;
+        visited[start] = 1;
+
+        let minX = x0;
+        let maxX = x0;
+        let minY = y0;
+        let maxY = y0;
+        let sumX = 0;
+        let sumY = 0;
+
+        while (head < tail) {
+          const idx = queue[head++];
+          const px = idx % W;
+          const py = (idx / W) | 0;
+          sumX += px;
+          sumY += py;
+          if (px < minX) minX = px;
+          if (px > maxX) maxX = px;
+          if (py < minY) minY = py;
+          if (py > maxY) maxY = py;
+
+          if (px > 0 && !visited[idx - 1] && categories[idx - 1] === faceClassId) {
+            visited[idx - 1] = 1;
+            queue[tail++] = idx - 1;
+          }
+          if (px + 1 < W && !visited[idx + 1] && categories[idx + 1] === faceClassId) {
+            visited[idx + 1] = 1;
+            queue[tail++] = idx + 1;
+          }
+          if (py > 0 && !visited[idx - W] && categories[idx - W] === faceClassId) {
+            visited[idx - W] = 1;
+            queue[tail++] = idx - W;
+          }
+          if (py + 1 < H && !visited[idx + W] && categories[idx + W] === faceClassId) {
+            visited[idx + W] = 1;
+            queue[tail++] = idx + W;
+          }
+        }
+
+        if (tail >= minPx) {
+          const mask = new Uint8Array(n);
+          for (let i = 0; i < tail; i++) mask[queue[i]] = 1;
+          results.push({
+            mask,
+            count: tail,
+            minX,
+            minY,
+            maxX,
+            maxY,
+            cx: sumX / tail,
+            cy: sumY / tail,
+          });
+        }
+      }
+    }
+
+    results.sort((a, b) => b.count - a.count);
+    return results.slice(0, 8);
   }
 
   /**
@@ -562,8 +662,307 @@
   }
 
   /**
+   * Computes orthonormal canvas vectors along tilted torso axis angleRad:
+   * `angleRad > 0` matches clockwise `ctx.rotate(+angleRad)`.
+   * @param {number} angleRad
+   */
+  function axisVectorsFromAngle(angleRad) {
+    const s = Math.sin(angleRad);
+    const c = Math.cos(angleRad);
+    return {
+      down: { x: -s, y: c },
+      right: { x: c, y: s },
+    };
+  }
+
+  /**
+   * Estimates head-to-torso inclination and rotated face bounds from MediaPipe categories.
+   * Uses a 2-pass distance-weighted upper-body centroid relative to face centroid so tilted
+   * poses react naturally (and clamps auto-angle to [-60°, +60°]).
+   *
+   * @param {Uint8Array} categories
+   * @param {number} cw
+   * @param {number} ch
+   * @param {{ mask: Uint8Array, minX: number, minY: number, maxX: number, maxY: number }} faceComp
+   * @param {{ BODY_SKIN: number, CLOTHES: number }} ids
+   */
+  function estimateTorsoPose(categories, cw, ch, faceComp, ids) {
+    let sumFx = 0;
+    let sumFy = 0;
+    let fCnt = 0;
+    for (let y = faceComp.minY; y <= faceComp.maxY; y++) {
+      const row = y * cw;
+      for (let x = faceComp.minX; x <= faceComp.maxX; x++) {
+        if (faceComp.mask[row + x] === 1) {
+          sumFx += x;
+          sumFy += y;
+          fCnt++;
+        }
+      }
+    }
+    const faceCx = fCnt > 0 ? sumFx / fCnt : (faceComp.minX + faceComp.maxX) * 0.5;
+    const faceCy = fCnt > 0 ? sumFy / fCnt : (faceComp.minY + faceComp.maxY) * 0.5;
+    const rawFW = Math.max(4, faceComp.maxX - faceComp.minX + 1);
+    const rawFH = Math.max(4, faceComp.maxY - faceComp.minY + 1);
+    const fD = Math.max(rawFW, rawFH);
+
+    // Pass 1: distance-weighted upper body centroid relative to face
+    const minDist1 = fD * 0.55;
+    const maxDist1 = fD * 2.2;
+    let vx1 = 0;
+    let vy1 = 0;
+    let w1Sum = 0;
+
+    const scanY0 = Math.max(0, Math.floor(faceCy - fD * 0.4));
+    const scanY1 = Math.min(ch - 1, Math.ceil(faceCy + maxDist1));
+    const scanX0 = Math.max(0, Math.floor(faceCx - maxDist1));
+    const scanX1 = Math.min(cw - 1, Math.ceil(faceCx + maxDist1));
+
+    for (let y = scanY0; y <= scanY1; y++) {
+      const row = y * cw;
+      const dy = y - faceCy;
+      for (let x = scanX0; x <= scanX1; x++) {
+        const c = categories[row + x];
+        if (c !== ids.BODY_SKIN && c !== ids.CLOTHES) continue;
+        const dx = x - faceCx;
+        const dist = Math.hypot(dx, dy);
+        if (dist < minDist1 || dist > maxDist1) continue;
+        if (dy < -fD * 0.25) continue;
+        const w = 1 / (1 + dist / fD);
+        vx1 += dx * w;
+        vy1 += dy * w;
+        w1Sum += w;
+      }
+    }
+
+    let angleRad = 0;
+    if (w1Sum >= 12) {
+      const len1 = Math.max(1e-5, Math.hypot(vx1, vy1));
+      const ux1 = vx1 / len1;
+      const uy1 = vy1 / len1;
+      const rx1 = uy1;
+      const ry1 = -ux1;
+
+      // Pass 2: filter strictly along torso corridor to reject outstretched side arms
+      let vx2 = 0;
+      let vy2 = 0;
+      let cnt2 = 0;
+      for (let y = scanY0; y <= scanY1; y++) {
+        const row = y * cw;
+        const dy = y - faceCy;
+        for (let x = scanX0; x <= scanX1; x++) {
+          const c = categories[row + x];
+          if (c !== ids.BODY_SKIN && c !== ids.CLOTHES) continue;
+          const dx = x - faceCx;
+          const projS = dx * ux1 + dy * uy1;
+          const projT = dx * rx1 + dy * ry1;
+          if (projS >= fD * 0.45 && projS <= fD * 2.0 && Math.abs(projT) <= fD * 1.25) {
+            const w = 1 / (1 + projS / fD);
+            vx2 += dx * w;
+            vy2 += dy * w;
+            cnt2++;
+          }
+        }
+      }
+
+      if (cnt2 >= 25) {
+        angleRad = Math.atan2(-vx2, vy2);
+      } else {
+        angleRad = Math.atan2(-vx1, vy1);
+      }
+      const maxRad = (60 * Math.PI) / 180;
+      if (!Number.isFinite(angleRad)) angleRad = 0;
+      else angleRad = Math.max(-maxRad, Math.min(maxRad, angleRad));
+    }
+
+    const { down, right } = axisVectorsFromAngle(angleRad);
+    let sMin = Infinity;
+    let sMax = -Infinity;
+    let tMin = Infinity;
+    let tMax = -Infinity;
+
+    for (let y = faceComp.minY; y <= faceComp.maxY; y++) {
+      const row = y * cw;
+      const dy = y - faceCy;
+      for (let x = faceComp.minX; x <= faceComp.maxX; x++) {
+        if (faceComp.mask[row + x] !== 1) continue;
+        const dx = x - faceCx;
+        const s = dx * down.x + dy * down.y;
+        const t = dx * right.x + dy * right.y;
+        if (s < sMin) sMin = s;
+        if (s > sMax) sMax = s;
+        if (t < tMin) tMin = t;
+        if (t > tMax) tMax = t;
+      }
+    }
+
+    if (!Number.isFinite(sMin)) {
+      sMin = -rawFH * 0.5;
+      sMax = rawFH * 0.5;
+      tMin = -rawFW * 0.5;
+      tMax = rawFW * 0.5;
+    }
+
+    const axisFW = Math.max(4, tMax - tMin + 1);
+    const axisFH = Math.max(4, sMax - sMin + 1);
+    const sChin = sMax;
+
+    // Lateral torso centerline offset along tilted `right` axis
+    const tSumBounds = axisFW * 2.2;
+    let sumT = 0;
+    let tCnt = 0;
+    const bandS0 = sChin + axisFH * 0.15;
+    const bandS1 = sChin + axisFH * 0.85;
+    for (let y = scanY0; y <= scanY1; y++) {
+      const row = y * cw;
+      const dy = y - faceCy;
+      for (let x = scanX0; x <= scanX1; x++) {
+        const c = categories[row + x];
+        if (c !== ids.BODY_SKIN && c !== ids.CLOTHES) continue;
+        const dx = x - faceCx;
+        const s = dx * down.x + dy * down.y;
+        const t = dx * right.x + dy * right.y;
+        if (s >= bandS0 && s <= bandS1 && Math.abs(t) <= tSumBounds) {
+          sumT += t;
+          tCnt++;
+        }
+      }
+    }
+    const rawShiftT = tCnt >= 20 ? sumT / tCnt : 0;
+    const torsoShiftT = Math.max(-axisFW * 0.4, Math.min(axisFW * 0.4, rawShiftT));
+
+    return {
+      faceCx,
+      faceCy,
+      angleRad,
+      angleDeg: (angleRad * 180) / Math.PI,
+      down,
+      right,
+      sMin,
+      sMax,
+      tMin,
+      tMax,
+      sChin,
+      axisFW,
+      axisFH,
+      torsoShiftT,
+    };
+  }
+
+  /**
+   * Computes tilted face projection bounds & torso centerline for a given effective angle.
+   * @param {Uint8Array} categories
+   * @param {number} cw
+   * @param {number} ch
+   * @param {{ mask: Uint8Array, minX: number, minY: number, maxX: number, maxY: number }} faceComp
+   * @param {{ faceCx: number, faceCy: number }} basePose
+   * @param {number} angleRad
+   * @param {{ BODY_SKIN: number, CLOTHES: number }} ids
+   */
+  function projectFaceAtAngle(categories, cw, ch, faceComp, basePose, angleRad, ids) {
+    const { down, right } = axisVectorsFromAngle(angleRad);
+    const { faceCx, faceCy } = basePose;
+
+    let sMin = Infinity;
+    let sMax = -Infinity;
+    let tMin = Infinity;
+    let tMax = -Infinity;
+    for (let y = faceComp.minY; y <= faceComp.maxY; y++) {
+      const row = y * cw;
+      const dy = y - faceCy;
+      for (let x = faceComp.minX; x <= faceComp.maxX; x++) {
+        if (faceComp.mask[row + x] !== 1) continue;
+        const dx = x - faceCx;
+        const s = dx * down.x + dy * down.y;
+        const t = dx * right.x + dy * right.y;
+        if (s < sMin) sMin = s;
+        if (s > sMax) sMax = s;
+        if (t < tMin) tMin = t;
+        if (t > tMax) tMax = t;
+      }
+    }
+
+    const rawFW = Math.max(4, faceComp.maxX - faceComp.minX + 1);
+    const rawFH = Math.max(4, faceComp.maxY - faceComp.minY + 1);
+    const axisFW = Number.isFinite(tMin) ? Math.max(4, tMax - tMin + 1) : rawFW;
+    const axisFH = Number.isFinite(sMin) ? Math.max(4, sMax - sMin + 1) : rawFH;
+    const sChin = Number.isFinite(sMax) ? sMax : rawFH * 0.5;
+
+    const maxR = Math.max(axisFW, axisFH) * 2.2;
+    const scanY0 = Math.max(0, Math.floor(faceCy - maxR * 0.4));
+    const scanY1 = Math.min(ch - 1, Math.ceil(faceCy + maxR));
+    const scanX0 = Math.max(0, Math.floor(faceCx - maxR));
+    const scanX1 = Math.min(cw - 1, Math.ceil(faceCx + maxR));
+
+    let sumT = 0;
+    let tCnt = 0;
+    const bandS0 = sChin + axisFH * 0.15;
+    const bandS1 = sChin + axisFH * 0.85;
+    for (let y = scanY0; y <= scanY1; y++) {
+      const row = y * cw;
+      const dy = y - faceCy;
+      for (let x = scanX0; x <= scanX1; x++) {
+        const c = categories[row + x];
+        if (c !== ids.BODY_SKIN && c !== ids.CLOTHES) continue;
+        const dx = x - faceCx;
+        const s = dx * down.x + dy * down.y;
+        const t = dx * right.x + dy * right.y;
+        if (s >= bandS0 && s <= bandS1 && Math.abs(t) <= axisFW * 2.2) {
+          sumT += t;
+          tCnt++;
+        }
+      }
+    }
+    const rawShiftT = tCnt >= 20 ? sumT / tCnt : 0;
+    const torsoShiftT = Math.max(-axisFW * 0.4, Math.min(axisFW * 0.4, rawShiftT));
+
+    return { down, right, sChin, axisFW, axisFH, torsoShiftT };
+  }
+
+  /**
+   * Zeroes out an inverted-U / smooth rounded dome cutout aligned to the tilted torso axis `(down, right)`,
+   * centered on the torso centerline so breasts/chest stay unselected even when tilted,
+   * while tilted shoulders and descending outer arms outside `±chestHalfW` remain selected.
+   *
+   * @param {Uint8Array} mask
+   * @param {number} W
+   * @param {number} H
+   * @param {{
+   *   originX: number,
+   *   originY: number,
+   *   down: { x: number, y: number },
+   *   right: { x: number, y: number },
+   *   chestTopS: number,
+   *   chestHalfW: number,
+   *   archRoundness: number
+   * }} params
+   */
+  function applyChestExclusionArch(mask, W, H, params) {
+    const { originX, originY, down, right, chestTopS, chestHalfW, archRoundness } = params;
+    if (chestHalfW < 2) return;
+
+    for (let y = 0; y < H; y++) {
+      const row = y * W;
+      const dy = y - originY;
+      for (let x = 0; x < W; x++) {
+        if (mask[row + x] === 0) continue;
+        const dx = x - originX;
+        const t = dx * right.x + dy * right.y;
+        if (Math.abs(t) > chestHalfW) continue;
+        const s = dx * down.x + dy * down.y;
+        if (s < chestTopS) continue;
+        const u = t / chestHalfW;
+        const archS = chestTopS + archRoundness * (1 - Math.sqrt(Math.max(0, 1 - u * u)));
+        if (s >= archS) {
+          mask[row + x] = 0;
+        }
+      }
+    }
+  }
+
+  /**
    * Builds a clean target-resolution binary mask (`1` = Face/Head region, `0` = Corpo/Background)
-   * from a Selfie Multiclass category map according to user mode & margin ("folga").
+   * from a Selfie Multiclass category map according to user mode, tilted torso angle & margin ("folga").
    *
    * @param {{ categories: Uint8Array, width: number, height: number, labels?: string[] }} catData
    * @param {number} targetW
@@ -573,22 +972,35 @@
    *   marginPx?: number,
    *   smoothPx?: number,
    *   shoulderDepth?: number,
-   *   includeCollar?: boolean
+   *   includeCollar?: boolean,
+   *   excludeChest?: boolean,
+   *   chestTop?: number,
+   *   chestWidth?: number,
+   *   tiltOffsetDeg?: number,
+   *   faceIndex?: number
    * }} [opts]
    * @returns {{
    *   mask: Uint8Array,
    *   facePixels: number,
    *   bodyPixels: number,
    *   hasFace: boolean,
-   *   faceBbox: RectBox | null
+   *   faceBbox: RectBox | null,
+   *   detectedTiltDeg: number,
+   *   faces: { index: number, cx: number, cy: number, bbox: RectBox, count: number }[],
+   *   selectedFaceIndex: number
    * }}
    */
   function buildHeadRegionMaskFromCategories(catData, targetW, targetH, opts = {}) {
     const mode = opts.mode || 'face-hair';
     const marginPx = Math.max(0, Math.min(80, Number(opts.marginPx ?? 10)));
     const smoothPx = Math.max(0, Math.min(12, Number(opts.smoothPx ?? 3)));
-    const shoulderDepth = Math.max(0.25, Math.min(1.4, Number(opts.shoulderDepth ?? 0.7)));
+    const shoulderDepth = Math.max(0.25, Math.min(2.0, Number(opts.shoulderDepth ?? 0.7)));
     const includeCollar = opts.includeCollar !== false;
+    const excludeChest = Boolean(opts.excludeChest);
+    const chestTop = Math.max(0.15, Math.min(1.4, Number(opts.chestTop ?? 0.5)));
+    const chestWidth = Math.max(0.35, Math.min(1.6, Number(opts.chestWidth ?? 0.9)));
+    const tiltOffsetDeg = Math.max(-60, Math.min(60, Number(opts.tiltOffsetDeg ?? 0)));
+    const reqFaceIdx = Math.max(0, Math.floor(Number(opts.faceIndex ?? 0)));
 
     const totalTarget = targetW * targetH;
     if (!catData || !catData.categories || catData.width < 2 || catData.height < 2) {
@@ -598,41 +1010,84 @@
         bodyPixels: totalTarget,
         hasFace: false,
         faceBbox: null,
+        detectedTiltDeg: 0,
+        faces: [],
+        selectedFaceIndex: 0,
       };
     }
 
     const { categories, width: cw, height: ch, labels } = catData;
     const ids = resolveClassIds(labels);
+    const sxScale = targetW / cw;
+    const syScale = targetH / ch;
 
-    // 1. Locate primary face component (`face-skin`, with upper `body-skin` fallback for stylized portraits)
-    let faceComp = extractLargestComponent(categories, cw, ch, (v) => v === ids.FACE_SKIN);
-    if (faceComp.count < Math.max(10, Math.floor(cw * ch * 0.0008))) {
+    // 1. Locate all valid face components (`face-skin`, with upper `body-skin` fallback for stylized portraits)
+    const minFaceLowPx = Math.max(10, Math.floor(cw * ch * 0.0008));
+    let faceComps = extractAllFaceComponents(categories, cw, ch, ids.FACE_SKIN, minFaceLowPx);
+    if (faceComps.length === 0) {
       const upperFallback = extractLargestComponent(
         categories,
         cw,
         ch,
         (v, _x, y) => v === ids.BODY_SKIN && y < ch * 0.65
       );
-      if (upperFallback.count > faceComp.count) {
-        faceComp = upperFallback;
+      if (upperFallback.count >= 8) {
+        faceComps = [
+          {
+            ...upperFallback,
+            cx: (upperFallback.minX + upperFallback.maxX) * 0.5,
+            cy: (upperFallback.minY + upperFallback.maxY) * 0.5,
+          },
+        ];
       }
     }
 
-    if (faceComp.count < 8) {
+    if (faceComps.length === 0) {
       return {
         mask: new Uint8Array(totalTarget),
         facePixels: 0,
         bodyPixels: totalTarget,
         hasFace: false,
         faceBbox: null,
+        detectedTiltDeg: 0,
+        faces: [],
+        selectedFaceIndex: 0,
       };
     }
+
+    const selectedFaceIndex = Math.min(faceComps.length - 1, reqFaceIdx);
+    const faceComp = faceComps[selectedFaceIndex];
+    const facesOut = faceComps.map((fc, idx) => ({
+      index: idx,
+      cx: Math.round(fc.cx * sxScale),
+      cy: Math.round(fc.cy * syScale),
+      count: fc.count,
+      bbox: {
+        x: Math.round(fc.minX * sxScale),
+        y: Math.round(fc.minY * syScale),
+        w: Math.max(1, Math.round((fc.maxX - fc.minX + 1) * sxScale)),
+        h: Math.max(1, Math.round((fc.maxY - fc.minY + 1) * syScale)),
+      },
+    }));
 
     const fW = Math.max(4, faceComp.maxX - faceComp.minX + 1);
     const fH = Math.max(4, faceComp.maxY - faceComp.minY + 1);
     const fCx = (faceComp.minX + faceComp.maxX) * 0.5;
     const padBridge = Math.max(2, Math.round(Math.min(fW, fH) * 0.1));
     const expandedFaceSeed = dilateLowResBox(faceComp.mask, cw, ch, padBridge);
+
+    // Estimate automatic torso tilt and apply optional user tilt offset
+    const pose = estimateTorsoPose(categories, cw, ch, faceComp, ids);
+    const effAngleRad = Math.max(
+      (-75 * Math.PI) / 180,
+      Math.min((75 * Math.PI) / 180, pose.angleRad + (tiltOffsetDeg * Math.PI) / 180)
+    );
+    const effProj =
+      Math.abs(tiltOffsetDeg) < 0.05
+        ? pose
+        : projectFaceAtAngle(categories, cw, ch, faceComp, pose, effAngleRad, ids);
+
+    const { down, right, sChin, axisFW, axisFH, torsoShiftT } = effProj;
 
     /** @type {Uint8Array} */
     let lowMask;
@@ -661,13 +1116,18 @@
       fillInteriorHoles(lowMask, cw, ch, 0.08);
     } else if (mode === 'face-hair') {
       const cand = new Uint8Array(cw * ch);
-      const cutY = Math.min(ch - 1, Math.round(faceComp.maxY + fH * 0.55));
-      const halfSpanX = fW * 2.1;
+      const cutS = sChin + axisFH * 0.55;
+      const halfSpanT = axisFW * 2.1;
 
-      for (let y = 0; y <= cutY; y++) {
+      for (let y = 0; y < ch; y++) {
         const row = y * cw;
+        const dy = y - pose.faceCy;
         for (let x = 0; x < cw; x++) {
-          if (Math.abs(x - fCx) > halfSpanX) continue;
+          const dx = x - pose.faceCx;
+          const s = dx * down.x + dy * down.y;
+          if (s > cutS) continue;
+          const t = dx * right.x + dy * right.y;
+          if (Math.abs(t) > halfSpanT) continue;
           const i = row + x;
           const c = categories[i];
           if (c === ids.FACE_SKIN || c === ids.HAIR || c === ids.OTHERS || faceComp.mask[i] === 1) {
@@ -679,11 +1139,11 @@
       lowMask = keepConnectedToSeed(cand, expandedFaceSeed, cw, ch);
       fillInteriorHoles(lowMask, cw, ch, 0.08);
     } else {
-      // 'head-shoulders'
+      // 'head-shoulders' in rotated torso `(s, t)` space
       const cand = new Uint8Array(cw * ch);
-      const cutY = Math.min(ch - 1, Math.round(faceComp.maxY + fH * shoulderDepth));
-      const halfSpanX = fW * (1.25 + shoulderDepth * 0.85);
-      const collarMinY = faceComp.maxY - fH * 0.12;
+      const cutS = sChin + axisFH * shoulderDepth;
+      const halfSpanT = axisFW * (1.35 + shoulderDepth * 0.95);
+      const collarMinS = sChin - axisFH * 0.12;
       const shoulderSeed = dilateLowResBox(
         faceComp.mask,
         cw,
@@ -691,10 +1151,15 @@
         Math.max(3, Math.round(Math.min(fW, fH) * 0.16))
       );
 
-      for (let y = 0; y <= cutY; y++) {
+      for (let y = 0; y < ch; y++) {
         const row = y * cw;
+        const dy = y - pose.faceCy;
         for (let x = 0; x < cw; x++) {
-          if (Math.abs(x - fCx) > halfSpanX) continue;
+          const dx = x - pose.faceCx;
+          const s = dx * down.x + dy * down.y;
+          if (s > cutS) continue;
+          const t = dx * right.x + dy * right.y;
+          if (Math.abs(t - torsoShiftT) > halfSpanT) continue;
           const i = row + x;
           const c = categories[i];
           if (
@@ -703,7 +1168,7 @@
             c === ids.BODY_SKIN ||
             c === ids.OTHERS ||
             faceComp.mask[i] === 1 ||
-            (includeCollar && c === ids.CLOTHES && y >= collarMinY)
+            (includeCollar && c === ids.CLOTHES && s >= collarMinS)
           ) {
             cand[i] = 1;
           }
@@ -728,13 +1193,35 @@
       fullMask = Geo.smoothBinaryMask(fullMask, targetW, targetH, smoothPx);
     }
 
+    const avgScale = Math.sqrt(sxScale * syScale);
+
+    // 5. Tilted chest / bust exclusion arch (applied AFTER dilation & smoothing)
+    if (excludeChest && mode !== 'face') {
+      const originLowX = pose.faceCx + torsoShiftT * right.x;
+      const originLowY = pose.faceCy + torsoShiftT * right.y;
+      const originX = originLowX * sxScale;
+      const originY = originLowY * syScale;
+      const torsoDeltaS = torsoShiftT * (right.x * down.x + right.y * down.y);
+      const chestTopS = (sChin + axisFH * chestTop - torsoDeltaS) * avgScale;
+      const chestHalfW = axisFW * avgScale * 0.92 * chestWidth;
+      const archRoundness = axisFH * avgScale * 0.2;
+
+      applyChestExclusionArch(fullMask, targetW, targetH, {
+        originX,
+        originY,
+        down,
+        right,
+        chestTopS,
+        chestHalfW,
+        archRoundness,
+      });
+    }
+
     let facePixels = 0;
     for (let i = 0; i < totalTarget; i++) {
       if (fullMask[i] === 1) facePixels++;
     }
 
-    const sxScale = targetW / cw;
-    const syScale = targetH / ch;
     return {
       mask: fullMask,
       facePixels,
@@ -746,7 +1233,359 @@
         w: Math.max(1, Math.round(fW * sxScale)),
         h: Math.max(1, Math.round(fH * syScale)),
       },
+      detectedTiltDeg: Math.round(pose.angleDeg * 10) / 10,
+      faces: facesOut,
+      selectedFaceIndex,
     };
+  }
+
+  /**
+   * Measures head dimensions, shoulder width, head centroid & torso tilt from a MediaPipe
+   * category map, scaled to `imgW x imgH`.
+   *
+   * @param {{ categories: Uint8Array, width: number, height: number, labels?: string[] }} catData
+   * @param {number} imgW
+   * @param {number} imgH
+   */
+  function measureHeadAndShoulders(catData, imgW, imgH) {
+    if (!catData || !catData.categories || catData.width < 2 || catData.height < 2) {
+      return {
+        hasFace: false,
+        headCenter: { x: imgW * 0.5, y: imgH * 0.5 },
+        headWidth: 0,
+        headHeight: 0,
+        headSize: 0,
+        hasShoulders: false,
+        shoulderWidth: 0,
+        shoulderLeft: null,
+        shoulderRight: null,
+        shoulderMid: null,
+        torsoAngleDeg: 0,
+        faceBbox: null,
+      };
+    }
+
+    const { categories, width: cw, height: ch, labels } = catData;
+    const ids = resolveClassIds(labels);
+
+    let faceComp = extractLargestComponent(categories, cw, ch, (v) => v === ids.FACE_SKIN);
+    if (faceComp.count < Math.max(10, Math.floor(cw * ch * 0.0008))) {
+      const upperFallback = extractLargestComponent(
+        categories,
+        cw,
+        ch,
+        (v, _x, y) => v === ids.BODY_SKIN && y < ch * 0.65
+      );
+      if (upperFallback.count > faceComp.count) faceComp = upperFallback;
+    }
+
+    if (faceComp.count < 8) {
+      return {
+        hasFace: false,
+        headCenter: { x: imgW * 0.5, y: imgH * 0.5 },
+        headWidth: 0,
+        headHeight: 0,
+        headSize: 0,
+        hasShoulders: false,
+        shoulderWidth: 0,
+        shoulderLeft: null,
+        shoulderRight: null,
+        shoulderMid: null,
+        torsoAngleDeg: 0,
+        faceBbox: null,
+      };
+    }
+
+    const pose = estimateTorsoPose(categories, cw, ch, faceComp, ids);
+    const { down, right, sChin, axisFW, axisFH } = pose;
+    const sx = imgW / cw;
+    const sy = imgH / ch;
+
+    // Robust 5th-95th percentile head dimensions along tilted axes
+    const tsFace = [];
+    const ssFace = [];
+    for (let y = faceComp.minY; y <= faceComp.maxY; y++) {
+      const row = y * cw;
+      const dy = y - pose.faceCy;
+      for (let x = faceComp.minX; x <= faceComp.maxX; x++) {
+        if (faceComp.mask[row + x] !== 1) continue;
+        const dx = x - pose.faceCx;
+        tsFace.push(dx * right.x + dy * right.y);
+        ssFace.push(dx * down.x + dy * down.y);
+      }
+    }
+    tsFace.sort((a, b) => a - b);
+    ssFace.sort((a, b) => a - b);
+    const q = (arr, p) => arr[Math.max(0, Math.min(arr.length - 1, Math.floor((arr.length - 1) * p)))];
+    const spanT = Math.max(axisFW * 0.7, q(tsFace, 0.96) - q(tsFace, 0.04) + 1);
+    const spanS = Math.max(axisFH * 0.7, q(ssFace, 0.96) - q(ssFace, 0.04) + 1);
+
+    const headWidth = Math.round(spanT * Math.hypot(right.x * sx, right.y * sy) * 10) / 10;
+    const headHeight = Math.round(spanS * Math.hypot(down.x * sx, down.y * sy) * 10) / 10;
+    const headSize = Math.round(Math.sqrt(headWidth * headHeight) * 10) / 10;
+    const headCenter = {
+      x: Math.round(pose.faceCx * sx * 10) / 10,
+      y: Math.round(pose.faceCy * sy * 10) / 10,
+    };
+
+    // Connected upper-body shoulder width measurement (excluding stray hands/people & outstretched forearms)
+    const fW = Math.max(4, faceComp.maxX - faceComp.minX + 1);
+    const fH = Math.max(4, faceComp.maxY - faceComp.minY + 1);
+    const seed = dilateLowResBox(faceComp.mask, cw, ch, Math.max(3, Math.round(Math.min(fW, fH) * 0.16)));
+    const personCand = new Uint8Array(cw * ch);
+    for (let i = 0; i < cw * ch; i++) {
+      const c = categories[i];
+      if (
+        c === ids.FACE_SKIN ||
+        c === ids.BODY_SKIN ||
+        c === ids.CLOTHES ||
+        c === ids.HAIR ||
+        c === ids.OTHERS
+      ) {
+        personCand[i] = 1;
+      }
+    }
+    const connectedPerson = keepConnectedToSeed(personCand, seed, cw, ch);
+
+    const shBand0 = sChin + axisFH * 0.2;
+    const shBand1 = sChin + axisFH * 0.72;
+    const maxLat = axisFW * 2.4;
+    const tsShoulder = [];
+    let sumShS = 0;
+
+    for (let y = 0; y < ch; y++) {
+      const row = y * cw;
+      const dy = y - pose.faceCy;
+      for (let x = 0; x < cw; x++) {
+        const i = row + x;
+        if (connectedPerson[i] !== 1) continue;
+        const c = categories[i];
+        if (c !== ids.BODY_SKIN && c !== ids.CLOTHES) continue;
+        const dx = x - pose.faceCx;
+        const s = dx * down.x + dy * down.y;
+        if (s < shBand0 || s > shBand1) continue;
+        const t = dx * right.x + dy * right.y;
+        if (Math.abs(t - pose.torsoShiftT) > maxLat) continue;
+        tsShoulder.push(t);
+        sumShS += s;
+      }
+    }
+
+    let hasShoulders = false;
+    let shoulderWidth = 0;
+    let shoulderLeft = null;
+    let shoulderRight = null;
+    let shoulderMid = null;
+
+    if (tsShoulder.length >= 24) {
+      tsShoulder.sort((a, b) => a - b);
+      const tLowL = q(tsShoulder, 0.03);
+      const tLowR = q(tsShoulder, 0.97);
+      const avgLowS = sumShS / tsShoulder.length;
+      const spanLow = Math.max(0, tLowR - tLowL + 1);
+      const pxPerT = Math.hypot(right.x * sx, right.y * sy);
+      const measuredW = Math.round(spanLow * pxPerT * 10) / 10;
+
+      if (measuredW >= headWidth * 1.22) {
+        hasShoulders = true;
+        shoulderWidth = measuredW;
+        shoulderLeft = {
+          x: Math.round((pose.faceCx + tLowL * right.x + avgLowS * down.x) * sx * 10) / 10,
+          y: Math.round((pose.faceCy + tLowL * right.y + avgLowS * down.y) * sy * 10) / 10,
+        };
+        shoulderRight = {
+          x: Math.round((pose.faceCx + tLowR * right.x + avgLowS * down.x) * sx * 10) / 10,
+          y: Math.round((pose.faceCy + tLowR * right.y + avgLowS * down.y) * sy * 10) / 10,
+        };
+        shoulderMid = {
+          x: (shoulderLeft.x + shoulderRight.x) * 0.5,
+          y: (shoulderLeft.y + shoulderRight.y) * 0.5,
+        };
+      }
+    }
+
+    return {
+      hasFace: true,
+      headCenter,
+      headWidth,
+      headHeight,
+      headSize,
+      hasShoulders,
+      shoulderWidth,
+      shoulderLeft,
+      shoulderRight,
+      shoulderMid,
+      torsoAngleDeg: Math.round(pose.angleDeg * 10) / 10,
+      faceBbox: {
+        x: Math.round(faceComp.minX * sx),
+        y: Math.round(faceComp.minY * sy),
+        w: Math.max(1, Math.round(fW * sx)),
+        h: Math.max(1, Math.round(fH * sy)),
+      },
+    };
+  }
+
+  /**
+   * Computes LayerTransform { scale, rotation, x, y } so imagem2 matches imagem1's
+   * head & shoulder dimensions and center/tilt according to the chosen metric.
+   *
+   * @param {ReturnType<typeof measureHeadAndShoulders>} m1
+   * @param {ReturnType<typeof measureHeadAndShoulders>} m2
+   * @param {number} img2W
+   * @param {number} img2H
+   * @param {number} docW
+   * @param {number} docH
+   * @param {{
+   *   metric?: 'head' | 'balanced' | 'shoulders',
+   *   alignPosition?: boolean,
+   *   alignRotation?: boolean,
+   *   scaleBiasPct?: number
+   * }} [opts]
+   */
+  function computeProportionMatchTransform(m1, m2, img2W, img2H, docW, docH, opts = {}) {
+    const metric = opts.metric || 'balanced';
+    const alignPosition = opts.alignPosition !== false;
+    const alignRotation = opts.alignRotation !== false;
+    const scaleBiasPct = Math.max(-25, Math.min(25, Number(opts.scaleBiasPct ?? 0)));
+
+    const headRatio = m1.headSize / Math.max(1, m2.headSize);
+    const bothShoulders = Boolean(m1.hasShoulders && m2.hasShoulders && m2.shoulderWidth > 1);
+    const shoulderRatio = bothShoulders ? m1.shoulderWidth / m2.shoulderWidth : headRatio;
+
+    let baseRatio = headRatio;
+    let usedMetric = metric;
+    let fellBackToHead = false;
+
+    if (metric === 'shoulders') {
+      if (bothShoulders) {
+        baseRatio = shoulderRatio;
+      } else {
+        baseRatio = headRatio;
+        usedMetric = 'head';
+        fellBackToHead = true;
+      }
+    } else if (metric === 'balanced') {
+      if (bothShoulders) {
+        baseRatio = Math.pow(headRatio, 0.65) * Math.pow(shoulderRatio, 0.35);
+      } else {
+        baseRatio = headRatio;
+        usedMetric = 'head';
+        fellBackToHead = true;
+      }
+    }
+
+    const biasedEffScale = baseRatio * (1 + scaleBiasPct / 100);
+    const fitScale = Math.min(docW / Math.max(1, img2W), docH / Math.max(1, img2H));
+    const scale = Math.max(0.2, Math.min(3.0, Math.round((biasedEffScale / Math.max(1e-5, fitScale)) * 1000) / 1000));
+
+    let rotation = alignRotation ? m1.torsoAngleDeg - m2.torsoAngleDeg : 0;
+    rotation = Math.max(-45, Math.min(45, Math.round(rotation * 10) / 10));
+
+    let tx = 0;
+    let ty = 0;
+    if (alignPosition) {
+      const actualEffScale = fitScale * scale;
+      const rotRad = (rotation * Math.PI) / 180;
+      const cosR = Math.cos(rotRad);
+      const sinR = Math.sin(rotRad);
+      const dx2 = (m2.headCenter.x - img2W * 0.5) * actualEffScale;
+      const dy2 = (m2.headCenter.y - img2H * 0.5) * actualEffScale;
+      const rotDx = dx2 * cosR - dy2 * sinR;
+      const rotDy = dx2 * sinR + dy2 * cosR;
+      const worldCenterX = m1.headCenter.x - rotDx;
+      const worldCenterY = m1.headCenter.y - rotDy;
+      tx = Math.round((worldCenterX - docW * 0.5) * 10) / 10;
+      ty = Math.round((worldCenterY - docH * 0.5) * 10) / 10;
+    }
+
+    return {
+      scale,
+      rotation,
+      x: tx,
+      y: ty,
+      headRatio: Math.round(headRatio * 1000) / 1000,
+      shoulderRatio: Math.round(shoulderRatio * 1000) / 1000,
+      bothShoulders,
+      usedMetric,
+      fellBackToHead,
+    };
+  }
+
+  /**
+   * Renders visual head bbox, center crosshair, shoulder bar and torso axis on a compact canvas.
+   * @param {HTMLCanvasElement} canvas
+   * @param {HTMLCanvasElement | HTMLImageElement} imgSource
+   * @param {ReturnType<typeof measureHeadAndShoulders> | null} metrics
+   */
+  function renderProportionOverlay(canvas, imgSource, metrics) {
+    if (!canvas || !imgSource) return;
+    const srcW = /** @type {HTMLImageElement} */ (imgSource).naturalWidth || imgSource.width || 1;
+    const srcH = /** @type {HTMLImageElement} */ (imgSource).naturalHeight || imgSource.height || 1;
+    const maxEdge = 320;
+    const sc = Math.min(1, maxEdge / Math.max(srcW, srcH));
+    const cw = Math.max(16, Math.round(srcW * sc));
+    const ch = Math.max(16, Math.round(srcH * sc));
+    canvas.width = cw;
+    canvas.height = ch;
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(imgSource, 0, 0, cw, ch);
+    if (!metrics || !metrics.hasFace) return;
+
+    const sx = cw / srcW;
+    const sy = ch / srcH;
+
+    ctx.save();
+    if (metrics.faceBbox) {
+      const b = metrics.faceBbox;
+      ctx.strokeStyle = '#22d3ee';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(b.x * sx, b.y * sy, b.w * sx, b.h * sy);
+    }
+
+    const hcx = metrics.headCenter.x * sx;
+    const hcy = metrics.headCenter.y * sy;
+    ctx.strokeStyle = '#22d3ee';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(hcx - 7, hcy);
+    ctx.lineTo(hcx + 7, hcy);
+    ctx.moveTo(hcx, hcy - 7);
+    ctx.lineTo(hcx, hcy + 7);
+    ctx.stroke();
+
+    // Spine / torso inclination vector
+    const ang = ((metrics.torsoAngleDeg || 0) * Math.PI) / 180;
+    const spineLen = Math.max(24, (metrics.headHeight || 40) * sy * 1.15);
+    ctx.setLineDash([4, 3]);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.78)';
+    ctx.beginPath();
+    ctx.moveTo(hcx, hcy);
+    ctx.lineTo(hcx - Math.sin(ang) * spineLen, hcy + Math.cos(ang) * spineLen);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    if (metrics.hasShoulders && metrics.shoulderLeft && metrics.shoulderRight) {
+      const lx = metrics.shoulderLeft.x * sx;
+      const ly = metrics.shoulderLeft.y * sy;
+      const rx = metrics.shoulderRight.x * sx;
+      const ry = metrics.shoulderRight.y * sy;
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(lx, ly);
+      ctx.lineTo(rx, ry);
+      ctx.stroke();
+
+      ctx.fillStyle = '#f59e0b';
+      for (const [px, py] of [[lx, ly], [rx, ry]]) {
+        ctx.beginPath();
+        ctx.arc(px, py, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
   }
 
   /**
@@ -758,8 +1597,10 @@
    * @param {Uint8Array} mask
    * @param {number} W
    * @param {number} H
+   * @param {Array} [faces]
+   * @param {number} [selectedFaceIndex]
    */
-  function renderPreviewOverlay(previewCanvas, bgCanvas, mask, W, H) {
+  function renderPreviewOverlay(previewCanvas, bgCanvas, mask, W, H, faces = [], selectedFaceIndex = 0) {
     if (!previewCanvas || !bgCanvas || !mask || W < 1 || H < 1) return;
     if (previewCanvas.width !== W || previewCanvas.height !== H) {
       previewCanvas.width = W;
@@ -814,14 +1655,358 @@
     }
 
     ctx.putImageData(imgData, 0, 0);
+
+    // Optional multi-face selection badges
+    if (Array.isArray(faces) && faces.length > 1) {
+      ctx.save();
+      for (let k = 0; k < faces.length; k++) {
+        const f = faces[k];
+        const active = f.index === selectedFaceIndex;
+        ctx.beginPath();
+        ctx.arc(f.cx, f.cy, active ? 13 : 11, 0, Math.PI * 2);
+        ctx.fillStyle = active ? 'rgba(34, 211, 238, 0.92)' : 'rgba(15, 23, 42, 0.85)';
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = active ? '#ffffff' : '#f59e0b';
+        ctx.stroke();
+
+        ctx.fillStyle = active ? '#042f2e' : '#fbbf24';
+        ctx.font = 'bold 11px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(f.index + 1), f.cx, f.cy + 0.5);
+      }
+      ctx.restore();
+    }
+  }
+
+  /**
+   * Lazy-loads MediaPipe Face Landmarker (~3.7 MB on first use) on a compact <=512px copy,
+   * extracts eyes, nose, mouth, face oval and 3D Yaw/Pitch/Roll, and IMMEDIATELY closes handles.
+   *
+   * @param {HTMLCanvasElement | HTMLImageElement} source
+   * @param {(msg: string) => void} [onProgress]
+   */
+  async function detectFaceLandmarks3D(source, onProgress) {
+    const srcW = source ? (/** @type {HTMLImageElement} */ (source).naturalWidth || source.width || 0) : 0;
+    const srcH = source ? (/** @type {HTMLImageElement} */ (source).naturalHeight || source.height || 0) : 0;
+    if (!source || srcW < 2 || srcH < 2) {
+      throw new Error('Imagem inválida para Landmarks 3D.');
+    }
+
+    if (_customLandmarkRunner) {
+      return await _customLandmarkRunner(source, onProgress);
+    }
+
+    const { FaceLandmarker, fileset } = await loadVisionBackend(onProgress);
+    if (!FaceLandmarker) {
+      throw new Error('FaceLandmarker indisponível nesta versão do MediaPipe.');
+    }
+
+    if (onProgress) onProgress('Carregando Face Landmarker 3D (~3.7 MB)...');
+
+    let landmarker = null;
+    try {
+      try {
+        landmarker = await FaceLandmarker.createFromOptions(fileset, {
+          baseOptions: { modelAssetPath: LANDMARK_MODEL_URL, delegate: 'GPU' },
+          runningMode: 'IMAGE',
+          numFaces: 1,
+          outputFacialTransformationMatrixes: true,
+        });
+      } catch (_) {
+        landmarker = await FaceLandmarker.createFromOptions(fileset, {
+          baseOptions: { modelAssetPath: LANDMARK_MODEL_URL, delegate: 'CPU' },
+          runningMode: 'IMAGE',
+          numFaces: 1,
+          outputFacialTransformationMatrixes: true,
+        });
+      }
+
+      const maxEdge = 512;
+      const sc = Math.min(1, maxEdge / Math.max(srcW, srcH));
+      const runW = Math.max(16, Math.round(srcW * sc));
+      const runH = Math.max(16, Math.round(srcH * sc));
+      const tmp = document.createElement('canvas');
+      tmp.width = runW;
+      tmp.height = runH;
+      const tCtx = tmp.getContext('2d');
+      if (tCtx) {
+        tCtx.imageSmoothingEnabled = true;
+        tCtx.imageSmoothingQuality = 'high';
+        tCtx.drawImage(source, 0, 0, runW, runH);
+      }
+
+      if (onProgress) onProgress('Extraindo 478 pontos faciais 3D...');
+
+      try {
+        const res = landmarker.detect(tmp);
+        const lmList = res && res.faceLandmarks && res.faceLandmarks[0];
+        if (!lmList || lmList.length < 264) {
+          return { hasFace: false, width: srcW, height: srcH };
+        }
+
+        const toPx = (idx) => ({
+          x: lmList[idx].x * srcW,
+          y: lmList[idx].y * srcH,
+        });
+        const midPx = (a, b) => {
+          const pA = toPx(a);
+          const pB = toPx(b);
+          return { x: (pA.x + pB.x) * 0.5, y: (pA.y + pB.y) * 0.5 };
+        };
+
+        // Right/Left iris centers (468 / 473) when refined, else eye corner midpoints
+        const eyeA = lmList.length >= 474 ? toPx(468) : midPx(33, 133);
+        const eyeB = lmList.length >= 474 ? toPx(473) : midPx(362, 263);
+        const leftEye = eyeA.x <= eyeB.x ? eyeA : eyeB;
+        const rightEye = eyeA.x <= eyeB.x ? eyeB : eyeA;
+        const noseTip = toPx(1);
+        const mouthCenter = midPx(13, 14);
+
+        const ovalIdx = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
+        const ovalPts = ovalIdx.filter((i) => i < lmList.length).map(toPx);
+
+        // Extract 3D Yaw / Pitch / Roll from transformation matrix or geometric anchors
+        const eyeDx = rightEye.x - leftEye.x;
+        const eyeDy = rightEye.y - leftEye.y;
+        const ipd = Math.max(1, Math.hypot(eyeDx, eyeDy));
+        let roll = (Math.atan2(eyeDy, eyeDx) * 180) / Math.PI;
+        const eyeMidX = (leftEye.x + rightEye.x) * 0.5;
+        const eyeMidY = (leftEye.y + rightEye.y) * 0.5;
+        let yaw = ((noseTip.x - eyeMidX) / (ipd * 0.5)) * 38;
+        let pitch = (((noseTip.y - eyeMidY) / ipd) - 0.52) * 45;
+
+        const matObj = res.facialTransformationMatrixes && res.facialTransformationMatrixes[0];
+        if (matObj && matObj.data && matObj.data.length >= 12) {
+          const m = matObj.data;
+          const mYaw = (Math.atan2(m[8], m[10]) * 180) / Math.PI;
+          const mPitch = (Math.atan2(-m[9], Math.max(1e-4, Math.hypot(m[0], m[1]))) * 180) / Math.PI;
+          const mRoll = (Math.atan2(-m[4], m[0]) * 180) / Math.PI;
+          if (Number.isFinite(mYaw) && Math.abs(mYaw) <= 75) yaw = mYaw;
+          if (Number.isFinite(mPitch) && Math.abs(mPitch) <= 60) pitch = mPitch;
+          if (Number.isFinite(mRoll) && Math.abs(mRoll) <= 60) roll = mRoll;
+        }
+
+        return {
+          hasFace: true,
+          leftEye,
+          rightEye,
+          noseTip,
+          mouthCenter,
+          ovalPts,
+          pose: {
+            yaw: Math.round(yaw * 10) / 10,
+            pitch: Math.round(pitch * 10) / 10,
+            roll: Math.round(roll * 10) / 10,
+          },
+          width: srcW,
+          height: srcH,
+        };
+      } finally {
+        tmp.width = 1;
+        tmp.height = 1;
+      }
+    } finally {
+      try {
+        if (landmarker && typeof landmarker.close === 'function') landmarker.close();
+      } catch (_) {}
+    }
+  }
+
+  /**
+   * Computes exact closed-form 2D similarity Procrustes alignment + 3D pose compatibility check
+   * across [leftEye, rightEye, noseTip, mouthCenter], supporting horizontal Flip X of img2.
+   *
+   * @param {any} lm1
+   * @param {any} lm2
+   * @param {number} img2W
+   * @param {number} img2H
+   * @param {number} docW
+   * @param {number} docH
+   * @param {{ flipX?: boolean }} [opts]
+   */
+  function computeLandmark3DAlignTransform(lm1, lm2, img2W, img2H, docW, docH, opts = {}) {
+    const flipX = Boolean(opts.flipX);
+
+    const pts1 = [lm1.leftEye, lm1.rightEye, lm1.noseTip, lm1.mouthCenter];
+    const pts2Raw = flipX
+      ? [
+          { x: img2W - lm2.rightEye.x, y: lm2.rightEye.y },
+          { x: img2W - lm2.leftEye.x, y: lm2.leftEye.y },
+          { x: img2W - lm2.noseTip.x, y: lm2.noseTip.y },
+          { x: img2W - lm2.mouthCenter.x, y: lm2.mouthCenter.y },
+        ]
+      : [lm2.leftEye, lm2.rightEye, lm2.noseTip, lm2.mouthCenter];
+
+    let c1x = 0, c1y = 0, c2x = 0, c2y = 0;
+    for (let i = 0; i < 4; i++) {
+      c1x += pts1[i].x;
+      c1y += pts1[i].y;
+      c2x += pts2Raw[i].x;
+      c2y += pts2Raw[i].y;
+    }
+    c1x *= 0.25;
+    c1y *= 0.25;
+    c2x *= 0.25;
+    c2y *= 0.25;
+
+    let denom = 0, A = 0, B = 0;
+    for (let i = 0; i < 4; i++) {
+      const dx1 = pts1[i].x - c1x;
+      const dy1 = pts1[i].y - c1y;
+      const dx2 = pts2Raw[i].x - c2x;
+      const dy2 = pts2Raw[i].y - c2y;
+      denom += dx2 * dx2 + dy2 * dy2;
+      A += dx2 * dx1 + dy2 * dy1;
+      B += dx2 * dy1 - dy2 * dx1;
+    }
+
+    const effScale = denom > 1e-4 ? Math.hypot(A, B) / denom : 1;
+    let rotRad = denom > 1e-4 ? Math.atan2(B, A) : 0;
+    let rotation = (rotRad * 180) / Math.PI;
+    if (rotation > 180) rotation -= 360;
+    if (rotation < -180) rotation += 360;
+    rotation = Math.max(-180, Math.min(180, Math.round(rotation * 10) / 10));
+
+    const fitScale = Math.min(docW / Math.max(1, img2W), docH / Math.max(1, img2H));
+    const scale = Math.max(0.2, Math.min(3.0, Math.round((effScale / Math.max(1e-5, fitScale)) * 1000) / 1000));
+    const actualEffScale = fitScale * scale;
+    const actualRotRad = (rotation * Math.PI) / 180;
+    const cosR = Math.cos(actualRotRad);
+    const sinR = Math.sin(actualRotRad);
+
+    const offX = (c2x - img2W * 0.5) * actualEffScale;
+    const offY = (c2y - img2H * 0.5) * actualEffScale;
+    const worldCx = c1x - (offX * cosR - offY * sinR);
+    const worldCy = c1y - (offX * sinR + offY * cosR);
+    const tx = Math.round((worldCx - docW * 0.5) * 10) / 10;
+    const ty = Math.round((worldCy - docH * 0.5) * 10) / 10;
+
+    // 3D Yaw / Pitch compatibility & Flip X suggestion
+    const p1 = lm1.pose || { yaw: 0, pitch: 0, roll: 0 };
+    const p2 = lm2.pose || { yaw: 0, pitch: 0, roll: 0 };
+    const rawDeltaYaw = Math.abs(p1.yaw - p2.yaw);
+    const flippedDeltaYaw = Math.abs(p1.yaw - (-p2.yaw));
+    const curYaw2 = flipX ? -p2.yaw : p2.yaw;
+    const deltaYaw = Math.round(Math.abs(p1.yaw - curYaw2) * 10) / 10;
+    const deltaPitch = Math.round(Math.abs(p1.pitch - p2.pitch) * 10) / 10;
+    const deltaRoll = Math.round(Math.abs(p1.roll - (flipX ? -p2.roll : p2.roll)) * 10) / 10;
+
+    const suggestFlipX = !flipX && rawDeltaYaw - flippedDeltaYaw >= 12;
+
+    /** @type {'good' | 'warn' | 'poor'} */
+    let compatibility = 'good';
+    let compatMessage = `Pose 3D compatível (ΔYaw ${deltaYaw}° • ΔPitch ${deltaPitch}°)`;
+    if (deltaYaw >= 28 || deltaPitch >= 22) {
+      compatibility = 'poor';
+      compatMessage = `⚠ Ângulo 3D bem diferente (ΔYaw ${deltaYaw}° • ΔPitch ${deltaPitch}°)`;
+    } else if (deltaYaw >= 14 || deltaPitch >= 12) {
+      compatibility = 'warn';
+      compatMessage = `Pose moderada (ΔYaw ${deltaYaw}° • ΔPitch ${deltaPitch}°)`;
+    }
+
+    return {
+      scale,
+      rotation,
+      x: tx,
+      y: ty,
+      flipX,
+      deltaYaw,
+      deltaPitch,
+      deltaRoll,
+      suggestFlipX,
+      compatibility,
+      compatMessage,
+    };
+  }
+
+  /**
+   * Renders 3D landmarks preview (eyes, nose, mouth, jaw contour & flipX mirror) into a compact canvas.
+   * @param {HTMLCanvasElement} canvas
+   * @param {HTMLCanvasElement | HTMLImageElement} imgSource
+   * @param {any} lm
+   * @param {boolean} [flipX=false]
+   */
+  function renderLandmarks3DOverlay(canvas, imgSource, lm, flipX = false) {
+    if (!canvas || !imgSource) return;
+    const srcW = /** @type {HTMLImageElement} */ (imgSource).naturalWidth || imgSource.width || 1;
+    const srcH = /** @type {HTMLImageElement} */ (imgSource).naturalHeight || imgSource.height || 1;
+    const maxEdge = 320;
+    const sc = Math.min(1, maxEdge / Math.max(srcW, srcH));
+    const cw = Math.max(16, Math.round(srcW * sc));
+    const ch = Math.max(16, Math.round(srcH * sc));
+    canvas.width = cw;
+    canvas.height = ch;
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.save();
+    if (flipX) {
+      ctx.translate(cw, 0);
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(imgSource, 0, 0, cw, ch);
+    ctx.restore();
+
+    if (!lm || !lm.hasFace) return;
+    const sx = cw / srcW;
+    const sy = ch / srcH;
+    const pt = (p) => ({
+      x: (flipX ? srcW - p.x : p.x) * sx,
+      y: p.y * sy,
+    });
+
+    ctx.save();
+    if (Array.isArray(lm.ovalPts) && lm.ovalPts.length >= 3) {
+      ctx.beginPath();
+      const first = pt(lm.ovalPts[0]);
+      ctx.moveTo(first.x, first.y);
+      for (let i = 1; i < lm.ovalPts.length; i++) {
+        const p = pt(lm.ovalPts[i]);
+        ctx.lineTo(p.x, p.y);
+      }
+      ctx.closePath();
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.55)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+
+    const anchors = [
+      { p: pt(lm.leftEye), color: '#22d3ee' },
+      { p: pt(lm.rightEye), color: '#22d3ee' },
+      { p: pt(lm.noseTip), color: '#f59e0b' },
+      { p: pt(lm.mouthCenter), color: '#f472b6' },
+    ];
+    for (const a of anchors) {
+      ctx.fillStyle = a.color;
+      ctx.beginPath();
+      ctx.arc(a.p.x, a.p.y, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   global.SplitMergeFaceSeg = {
     VISION_SOURCES,
     MODEL_URL,
+    LANDMARK_MODEL_URL,
     segmentImageCategories,
+    extractAllFaceComponents,
+    estimateTorsoPose,
     buildHeadRegionMaskFromCategories,
+    measureHeadAndShoulders,
+    computeProportionMatchTransform,
+    renderProportionOverlay,
     renderPreviewOverlay,
+    detectFaceLandmarks3D,
+    computeLandmark3DAlignTransform,
+    renderLandmarks3DOverlay,
     _setCustomRunner,
+    _setCustomLandmarkRunner,
   };
 })(window);
