@@ -10,9 +10,14 @@
    * @returns {HTMLCanvasElement}
    */
   function createCanvas(w, h) {
+    const cw = Math.max(1, Math.round(w));
+    const ch = Math.max(1, Math.round(h));
+    if (typeof document === 'undefined' && typeof OffscreenCanvas !== 'undefined') {
+      return /** @type {any} */ (new OffscreenCanvas(cw, ch));
+    }
     const c = document.createElement('canvas');
-    c.width = Math.max(1, Math.round(w));
-    c.height = Math.max(1, Math.round(h));
+    c.width = cw;
+    c.height = ch;
     return c;
   }
 
@@ -21,8 +26,9 @@
    * @returns {HTMLCanvasElement}
    */
   function sourceToCanvas(src) {
-    const w = src instanceof HTMLImageElement ? src.naturalWidth || src.width : src.width;
-    const h = src instanceof HTMLImageElement ? src.naturalHeight || src.height : src.height;
+    const isImg = typeof HTMLImageElement !== 'undefined' && src instanceof HTMLImageElement;
+    const w = isImg ? src.naturalWidth || src.width : src.width;
+    const h = isImg ? src.naturalHeight || src.height : src.height;
     const c = createCanvas(w, h);
     const ctx = c.getContext('2d', { willReadFrequently: true });
     if (ctx) {
@@ -1928,4 +1934,4 @@
     createMaskFromIsolatedFace,
     generateDemoAssets,
   };
-})(window);
+})(typeof self !== 'undefined' ? self : window);

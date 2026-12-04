@@ -1216,11 +1216,39 @@ input[type='range'] {
   -webkit-overflow-scrolling: touch;
 }
 
+.fd-modal-box > * {
+  flex-shrink: 0;
+}
+
+.fd-modal-box.fd-pinned-layout {
+  overflow: hidden;
+}
+
+.fd-modal-box > .fd-scroll-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-right: 2px;
+  touch-action: pan-y;
+}
+
+.fd-scroll-body > * {
+  flex-shrink: 0;
+}
+
 .fd-preview-wrap {
   position: relative;
+  flex-shrink: 0;
   width: 100%;
   height: 260px;
+  min-height: 170px;
   max-height: 36vh;
+  max-height: 36dvh;
   background: #05070d;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
@@ -1416,6 +1444,7 @@ input[type='range'] {
 }
 
 .pm-canvas-wrap {
+  flex-shrink: 0;
   width: 100%;
   height: 175px;
   background: #05070d;
@@ -1498,6 +1527,162 @@ input[type='range'] {
   border-radius: 6px;
   background: rgba(56, 189, 248, 0.08);
   border: 1px solid rgba(56, 189, 248, 0.28);
+}
+
+/* Studio Pro UX: Smart Presets, Snapshots A/B/C & Engine Diagnostics */
+.preset-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 5px;
+}
+
+.preset-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-main);
+  text-align: left;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.preset-chip:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--bg-card-hover);
+}
+
+.preset-chip.active {
+  border-color: var(--accent-cyan);
+  background: rgba(56, 189, 248, 0.14);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.22);
+}
+
+.preset-chip-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.preset-chip-sub {
+  font-size: 9px;
+  color: var(--text-secondary);
+}
+
+.snap-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+}
+
+.snap-slot-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.snap-slot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  padding: 5px 4px;
+  border-radius: 6px;
+  border: 1px dashed var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: all 0.14s ease;
+  min-height: 40px;
+}
+
+.snap-slot.filled {
+  border-style: solid;
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.1);
+  color: #f8fafc;
+}
+
+.snap-slot.active {
+  border-color: var(--accent-cyan);
+  background: rgba(56, 189, 248, 0.18);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25);
+}
+
+.snap-slot-title {
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.snap-slot-sub {
+  font-size: 9px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.snap-mini-actions {
+  display: flex;
+  gap: 3px;
+  justify-content: center;
+}
+
+.snap-mini-btn {
+  flex: 1;
+  padding: 2px 4px;
+  font-size: 9.5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.snap-mini-btn:hover {
+  color: #fff;
+  border-color: var(--border-strong);
+}
+
+.engine-status-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+}
+
+.engine-pill {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  font-size: 11px;
+}
+
+.engine-pill-name {
+  font-size: 10px;
+  color: var(--text-secondary);
+}
+
+.engine-pill-val {
+  font-weight: 700;
+  color: var(--accent-cyan);
+}
+
+.engine-pill.ok .engine-pill-val {
+  color: #34d399;
+}
+
+.engine-pill.warn .engine-pill-val {
+  color: #fbbf24;
 }
 
 .eye-canvas-wrap canvas {
@@ -2314,7 +2499,9 @@ input[type='range'] {
   }
 
   .fd-preview-wrap {
-    height: 215px;
+    height: 210px;
+    min-height: 160px;
+    max-height: 34dvh;
   }
 
   .pm-preview-grid {

@@ -1571,4 +1571,4 @@
     symEigen3x3,
     computeMongeKantorovichMatrix,
   };
-})(window);
+})(typeof self !== 'undefined' ? self : window);

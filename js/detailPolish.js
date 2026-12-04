@@ -642,4 +642,4 @@
     paintSoftBrushStroke,
     paintBinaryMaskStroke,
   };
-})(window);
+})(typeof self !== 'undefined' ? self : window);

@@ -505,7 +505,10 @@
     const mask = new Uint8Array(W * H);
     if (!polygon || polygon.length < 3 || W <= 0 || H <= 0) return mask;
 
-    const canvas = document.createElement('canvas');
+    const canvas =
+      typeof document !== 'undefined'
+        ? document.createElement('canvas')
+        : /** @type {any} */ (new OffscreenCanvas(W, H));
     canvas.width = W;
     canvas.height = H;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -1003,5 +1006,5 @@
     computeMaskCentroid,
     computeSimilarityTransformFromEyes,
   };
-})(window);
+})(typeof self !== 'undefined' ? self : window);
 

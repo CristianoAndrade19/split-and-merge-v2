@@ -12,6 +12,8 @@
   const Prompts = window.SplitMergePrompts;
   const Storage = window.SplitMergeStorage;
   const FaceSeg = window.SplitMergeFaceSeg;
+  const Engine = window.SplitMergeEngine;
+  const StudioPro = window.SplitMergeStudioPro;
   const ViewportClass = window.SplitMergeViewport;
 
   /**
@@ -27,7 +29,7 @@
     { id: 'obsidian-mono', name: 'Preto + Prata', sub: 'Minimalista Puro', accent: '#f4f4f5', accent2: '#a1a1aa', themeColor: '#000000' },
   ];
 
-  const APP_VERSION = 'v3.8';
+  const APP_VERSION = 'v4.0';
   const ACTIVE_PROJECT_KEY = 'sm_active_project_id';
   const RESUME_GUARD_KEY = 'sm_resume_guard';
 
@@ -259,11 +261,66 @@
     _step6PreviewMaskCanvas: null,
     /** @type {SkinDiagnostics | null} */
     skinDiagnostics: null,
+
+    // --- Architecture (v4.0 Proxy + Worker + WebGL2) & Studio Pro UX ---
+    /** @type {'off' | 'heatmap' | 'zebra'} */
+    inspectMode: 'off',
+    /** @type {HTMLCanvasElement | null} */
+    _inspectOverlayCanvas: null,
+    _inspectOverlayKey: '',
+    /** @type {{ A: any, B: any, C: any }} */
+    studioSnapshots: { A: null, B: null, C: null },
+    /** @type {'A' | 'B' | 'C' | null} */
+    activeSnapshotSlot: null,
+    /** @type {string | null} */
+    activePresetId: null,
+    _restoreMaskVersion: 0,
+    /** @type {HTMLCanvasElement | null} */
+    _step5PreviewCanvas: null,
+    /** @type {HTMLCanvasElement | null} */
+    _step55PreviewCanvas: null,
   };
+
+  /** Cached ~460px Stage 5 interactive proxy inputs for 60fps mobile slider drags */
+  let _step5PreviewCache = null;
+  let _step5DraggingPreview = false;
+  let _step5CommitTimer = 0;
+
+  /** Cached ~640px Stage 5.5 interactive proxy/WebGL2 inputs */
+  let _step55PreviewCache = null;
+  let _step55DraggingPreview = false;
+  let _step55CommitTimer = 0;
 
   /** Cached ~420px Stage 6 interactive preview inputs for 60fps mobile slider drags */
   let _step6PreviewCache = null;
   let _step6DraggingPreview = false;
+  let _step6CommitTimer = 0;
+
+  function invalidateInspectOverlay() {
+    state._inspectOverlayKey = '';
+    setStateCanvas('_inspectOverlayCanvas', null);
+  }
+
+  function releaseStep5PreviewCache() {
+    _step5DraggingPreview = false;
+    setStateCanvas('_step5PreviewCanvas', null);
+    if (_step5PreviewCache) {
+      Ops.releaseCanvas(_step5PreviewCache.faceSmall);
+      Ops.releaseCanvas(_step5PreviewCache.bodySmall);
+      Ops.releaseCanvas(_step5PreviewCache.origSmall);
+      _step5PreviewCache = null;
+    }
+  }
+
+  function releaseStep55PreviewCache() {
+    _step55DraggingPreview = false;
+    setStateCanvas('_step55PreviewCanvas', null);
+    if (_step55PreviewCache) {
+      Ops.releaseCanvas(_step55PreviewCache.finalSmall);
+      Ops.releaseCanvas(_step55PreviewCache.origSmall);
+      _step55PreviewCache = null;
+    }
+  }
 
   function releaseStep6PreviewCache() {
     _step6DraggingPreview = false;
@@ -820,8 +877,17 @@
       state.edtCustomOutSq = null;
       state.edtCustomInSq = null;
     }
+    if (targetStep !== 5) {
+      releaseStep5PreviewCache();
+    }
+    if (targetStep !== 5.5) {
+      releaseStep55PreviewCache();
+    }
     if (targetStep !== 6) {
       releaseStep6PreviewCache();
+    }
+    if (targetStep < 5) {
+      invalidateInspectOverlay();
     }
     return released;
   }
@@ -1321,6 +1387,448 @@
   }
 
   /**
+   * Downsamples a binary or 0..255 Uint8Array mask from (W x H) to (pw x ph) nearest-neighbor.
+   */
+  function downsampleMaskToSize(mask, W, H, pw, ph) {
+    if (!mask) return null;
+    const scaleX = pw / Math.max(1, W);
+    const scaleY = ph / Math.max(1, H);
+    const out = new Uint8Array(pw * ph);
+    for (let y = 0; y < ph; y++) {
+      const sy = Math.min(H - 1, Math.floor((y + 0.5) / scaleY));
+      const sRow = sy * W;
+      const dRow = y * pw;
+      for (let x = 0; x < pw; x++) {
+        const sx = Math.min(W - 1, Math.floor((x + 0.5) / scaleX));
+        out[dRow + x] = mask[sRow + sx];
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Builds or reuses a cached ~460px Stage 5 dataset for 60fps interactive slider drags.
+   */
+  function ensureStep5PreviewCache() {
+    if (
+      !state.facePrecisaCanvas ||
+      !state.corpoSemBordasCanvas ||
+      !state.img1Canvas ||
+      !state.mergeFaceMask
+    ) {
+      return null;
+    }
+    if (
+      _step5PreviewCache &&
+      _step5PreviewCache.faceRef === state.facePrecisaCanvas &&
+      _step5PreviewCache.bodyRef === state.corpoSemBordasCanvas &&
+      _step5PreviewCache.maskRef === state.mergeFaceMask
+    ) {
+      return _step5PreviewCache;
+    }
+    releaseStep5PreviewCache();
+
+    const W = state.img1Canvas.width;
+    const H = state.img1Canvas.height;
+    const maxDim = Math.max(W, H);
+    const scale = maxDim <= 480 ? 1 : 460 / maxDim;
+    const pw = Math.max(16, Math.round(W * scale));
+    const ph = Math.max(16, Math.round(H * scale));
+
+    const makeSmall = (srcC) => {
+      const c = Ops.createCanvas(pw, ph);
+      const ctx = c.getContext('2d', { willReadFrequently: true });
+      if (ctx) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'medium';
+        ctx.drawImage(srcC, 0, 0, pw, ph);
+      }
+      return c;
+    };
+
+    const faceSmall = makeSmall(state.facePrecisaCanvas);
+    const bodySmall = makeSmall(state.corpoSemBordasCanvas);
+    const origSmall = makeSmall(state.img1Canvas);
+    const mergeMaskSmall = /** @type {Uint8Array} */ (
+      downsampleMaskToSize(state.mergeFaceMask, W, H, pw, ph)
+    );
+    const origMaskSmall = downsampleMaskToSize(state.faceMask1, W, H, pw, ph);
+    const edtOutSmall = Geo.computeEDT2DSq(mergeMaskSmall, 0, pw, ph);
+    const edtOrigInSmall = origMaskSmall ? Geo.computeEDT2DSq(origMaskSmall, 0, pw, ph) : null;
+    const boxSmall = state.mergeFaceBox
+      ? {
+          x: Math.max(0, Math.floor(state.mergeFaceBox.x * scale)),
+          y: Math.max(0, Math.floor(state.mergeFaceBox.y * scale)),
+          w: Math.max(4, Math.round(state.mergeFaceBox.w * scale)),
+          h: Math.max(4, Math.round(state.mergeFaceBox.h * scale)),
+        }
+      : null;
+
+    _step5PreviewCache = {
+      faceRef: state.facePrecisaCanvas,
+      bodyRef: state.corpoSemBordasCanvas,
+      maskRef: state.mergeFaceMask,
+      scale,
+      pw,
+      ph,
+      faceSmall,
+      bodySmall,
+      origSmall,
+      mergeMaskSmall,
+      origMaskSmall,
+      edtOutSmall,
+      edtOrigInSmall,
+      boxSmall,
+    };
+    return _step5PreviewCache;
+  }
+
+  function runStep5FastPreview() {
+    const cache = ensureStep5PreviewCache();
+    if (!cache) return;
+    const fm = state.finalMerge;
+    const needsAdvanced = fm.mode !== 'none' || fm.colorMatchStrength > 0.001;
+    setStateCanvas('_step5PreviewCanvas', null);
+
+    if (!needsAdvanced) {
+      setStateCanvas(
+        '_step5PreviewCanvas',
+        Ops.uniteByComplementaryMask(cache.faceSmall, cache.bodySmall, cache.mergeMaskSmall)
+      );
+      return;
+    }
+
+    const scaledOpts = {
+      ...fm,
+      radiusPx: Math.max(1, Math.round((fm.radiusPx || 28) * cache.scale)),
+    };
+    const out = Seam.mergeFinalAdvanced({
+      facePreciseCanvas: cache.faceSmall,
+      corpoSemBordasCanvas: cache.bodySmall,
+      origFullCanvas: cache.origSmall,
+      mergeFaceMask: cache.mergeMaskSmall,
+      origFaceMask1: cache.origMaskSmall,
+      edtToOutsideSq: cache.edtOutSmall,
+      edtInsideOrigFaceSq: scaledOpts.protectCoreFace ? cache.edtOrigInSmall : null,
+      mergeBox: cache.boxSmall,
+      options: scaledOpts,
+    });
+    setStateCanvas('_step5PreviewCanvas', out);
+  }
+
+  /**
+   * Commits full-resolution Step 5 merge offloaded to Web Worker (with sync CPU fallback).
+   */
+  async function commitStep5FullResAsync() {
+    clearTimeout(_step5CommitTimer);
+    if (
+      !state.facePrecisaCanvas ||
+      !state.corpoSemBordasCanvas ||
+      !state.mergeFaceMask ||
+      !state.img1Canvas
+    ) {
+      _step5DraggingPreview = false;
+      recomputeStep5Outputs(true);
+      syncViewportScene();
+      updateSidebarThumbnails();
+      return;
+    }
+
+    const fm = state.finalMerge;
+    const needsAdvanced = fm.mode !== 'none' || fm.colorMatchStrength > 0.001;
+    if (!needsAdvanced || !Engine || !Engine.getEngineStatus().workerReady) {
+      _step5DraggingPreview = false;
+      recomputeStep5Outputs(true);
+      syncViewportScene();
+      updateSidebarThumbnails();
+      scheduleAutoSaveProject(500);
+      return;
+    }
+
+    const snapshotOpts = { ...fm };
+    const snapFace = state.facePrecisaCanvas;
+    const snapBody = state.corpoSemBordasCanvas;
+    const snapImg1 = state.img1Canvas;
+    const snapMask = state.mergeFaceMask;
+
+    const workerRes = await Engine.runStep5MergeAsync({
+      facePreciseCanvas: snapFace,
+      corpoSemBordasCanvas: snapBody,
+      origFullCanvas: snapImg1,
+      mergeFaceMask: snapMask,
+      origFaceMask1: state.faceMask1,
+      mergeBox: state.mergeFaceBox,
+      options: snapshotOpts,
+    });
+
+    if (!workerRes) return;
+    if (state.facePrecisaCanvas !== snapFace || state.corpoSemBordasCanvas !== snapBody) {
+      Ops.releaseCanvas(workerRes.canvas);
+      return;
+    }
+
+    _step5DraggingPreview = false;
+    setStateCanvas('_step5PreviewCanvas', null);
+    dirtySteps[5] = false;
+    releaseStep55PreviewCache();
+    releaseStep6PreviewCache();
+    invalidateInspectOverlay();
+    setStateCanvas('imgFinalUnblendedCanvas', null);
+    setStateCanvas('imgFinalCanvas', workerRes.canvas);
+    state.detailMetrics = null;
+    markDirtyFrom(5.5);
+
+    syncViewportScene();
+    updateSidebarThumbnails();
+    scheduleAutoSaveProject(500);
+  }
+
+  /**
+   * Builds or reuses a cached ~640px Stage 5.5 dataset for WebGL2 GPU (<2ms) or CPU proxy drags.
+   */
+  function ensureStep55PreviewCache() {
+    if (!state.imgFinalCanvas || !state.img1Canvas || !state.mergeFaceMask) return null;
+    if (
+      _step55PreviewCache &&
+      _step55PreviewCache.finalRef === state.imgFinalCanvas &&
+      _step55PreviewCache.maskRef === state.mergeFaceMask
+    ) {
+      return _step55PreviewCache;
+    }
+    releaseStep55PreviewCache();
+
+    const W = state.imgFinalCanvas.width;
+    const H = state.imgFinalCanvas.height;
+    const maxDim = Math.max(W, H);
+    const scale = maxDim <= 640 ? 1 : 640 / maxDim;
+    const pw = Math.max(16, Math.round(W * scale));
+    const ph = Math.max(16, Math.round(H * scale));
+
+    const makeSmall = (srcC) => {
+      const c = Ops.createCanvas(pw, ph);
+      const ctx = c.getContext('2d', { willReadFrequently: true });
+      if (ctx) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'medium';
+        ctx.drawImage(srcC, 0, 0, pw, ph);
+      }
+      return c;
+    };
+
+    const finalSmall = makeSmall(state.imgFinalCanvas);
+    const origSmall = makeSmall(state.img1Canvas);
+    const mergeMaskSmall = /** @type {Uint8Array} */ (
+      downsampleMaskToSize(state.mergeFaceMask, W, H, pw, ph)
+    );
+    const edtSmall = Geo.computeEDT2DSq(mergeMaskSmall, 0, pw, ph);
+    const smallMetrics = DetailPolish
+      ? DetailPolish.analyzeDetailMetrics(finalSmall, origSmall, mergeMaskSmall, edtSmall)
+      : null;
+
+    _step55PreviewCache = {
+      finalRef: state.imgFinalCanvas,
+      maskRef: state.mergeFaceMask,
+      scale,
+      pw,
+      ph,
+      finalSmall,
+      origSmall,
+      mergeMaskSmall,
+      edtSmall,
+      smallMetrics,
+      restoreVer: -1,
+      restoreSmall: null,
+    };
+    return _step55PreviewCache;
+  }
+
+  function runStep55FastPreview() {
+    const cache = ensureStep55PreviewCache();
+    if (!cache || !DetailPolish) return;
+
+    const W = state.imgFinalCanvas ? state.imgFinalCanvas.width : cache.pw;
+    const H = state.imgFinalCanvas ? state.imgFinalCanvas.height : cache.ph;
+    if (cache.restoreVer !== state._restoreMaskVersion) {
+      cache.restoreSmall = state.restoreOrigMask
+        ? downsampleMaskToSize(state.restoreOrigMask, W, H, cache.pw, cache.ph)
+        : null;
+      cache.restoreVer = state._restoreMaskVersion;
+    }
+
+    const scaledOpts = {
+      ...state.detailPolish,
+      featherPx: Math.max(3, Math.round((state.detailPolish.featherPx || 16) * cache.scale)),
+    };
+
+    if (Engine && Engine.getEngineStatus().webgl2Ready) {
+      const target =
+        state._step55PreviewCanvas || Ops.createCanvas(cache.pw, cache.ph);
+      const rendered = Engine.renderStep55WebGL({
+        inputFinalCanvas: cache.finalSmall,
+        origImg1Canvas: cache.origSmall,
+        mergeFaceMask: cache.mergeMaskSmall,
+        edtToOutsideSq: cache.edtSmall,
+        restoreOrigMask: cache.restoreSmall,
+        restoreMaskVersion: state._restoreMaskVersion,
+        options: scaledOpts,
+        metrics: cache.smallMetrics,
+        targetCanvas: target,
+      });
+      if (rendered) {
+        if (state._step55PreviewCanvas !== rendered) {
+          setStateCanvas('_step55PreviewCanvas', rendered);
+        }
+        return;
+      }
+    }
+
+    const res = DetailPolish.applyDetailPolish({
+      inputFinalCanvas: cache.finalSmall,
+      origImg1Canvas: cache.origSmall,
+      mergeFaceMask: cache.mergeMaskSmall,
+      edtToOutsideSq: cache.edtSmall,
+      mergeBox: null,
+      restoreOrigMask: cache.restoreSmall,
+      options: scaledOpts,
+      metrics: cache.smallMetrics,
+    });
+    setStateCanvas('_step55PreviewCanvas', res.canvas);
+  }
+
+  /**
+   * Commits full-resolution Step 5.5 details offloaded to Web Worker (with sync CPU fallback).
+   */
+  async function commitStep55FullResAsync() {
+    clearTimeout(_step55CommitTimer);
+    if (!state.imgFinalCanvas || !state.img1Canvas || !state.mergeFaceMask) {
+      _step55DraggingPreview = false;
+      recomputeStep55Outputs(true, false);
+      syncViewportScene();
+      updateSidebarLiveValues();
+      updateSidebarThumbnails();
+      return;
+    }
+
+    if (!Engine || !Engine.getEngineStatus().workerReady) {
+      _step55DraggingPreview = false;
+      recomputeStep55Outputs(true, false);
+      syncViewportScene();
+      updateSidebarLiveValues();
+      updateSidebarThumbnails();
+      scheduleAutoSaveProject(500);
+      return;
+    }
+
+    const snapFinal = state.imgFinalCanvas;
+    const snapImg1 = state.img1Canvas;
+    const snapMask = state.mergeFaceMask;
+    const snapOpts = { ...state.detailPolish };
+
+    if (!state.detailMetrics && DetailPolish) {
+      if (!state.edtMergeInsideSq) {
+        state.edtMergeInsideSq = Geo.computeEDT2DSq(snapMask, 0, snapImg1.width, snapImg1.height);
+      }
+      state.detailMetrics = DetailPolish.analyzeDetailMetrics(
+        snapFinal,
+        snapImg1,
+        snapMask,
+        state.edtMergeInsideSq
+      );
+    }
+
+    const workerRes = await Engine.runStep55DetailsAsync({
+      inputFinalCanvas: snapFinal,
+      origImg1Canvas: snapImg1,
+      mergeFaceMask: snapMask,
+      restoreOrigMask: state.restoreOrigMask,
+      mergeBox: state.mergeFaceBox,
+      options: snapOpts,
+      metrics: state.detailMetrics,
+    });
+
+    if (!workerRes) return;
+    if (state.imgFinalCanvas !== snapFinal || state.mergeFaceMask !== snapMask) {
+      Ops.releaseCanvas(workerRes.canvas);
+      return;
+    }
+
+    _step55DraggingPreview = false;
+    setStateCanvas('_step55PreviewCanvas', null);
+    dirtySteps[5.5] = false;
+    releaseStep6PreviewCache();
+    invalidateInspectOverlay();
+    setStateCanvas('imgDetailsCanvas', workerRes.canvas);
+    state.detailMetrics = workerRes.metrics;
+    markDirtyFrom(6);
+
+    syncViewportScene();
+    updateSidebarLiveValues();
+    updateSidebarThumbnails();
+    scheduleAutoSaveProject(500);
+  }
+
+  /**
+   * Commits full-resolution Step 6 skin post-processing offloaded to Web Worker (with sync fallback).
+   */
+  async function commitStep6FullRes() {
+    clearTimeout(_step6CommitTimer);
+    const step6Src = state.imgDetailsCanvas || state.imgFinalCanvas;
+    if (
+      !step6Src ||
+      !state.img1Canvas ||
+      !state.mergeFaceMask ||
+      !Engine ||
+      !Engine.getEngineStatus().workerReady
+    ) {
+      _step6DraggingPreview = false;
+      recomputeStep6Outputs();
+      syncViewportScene();
+      updateSidebarLiveValues();
+      updateSidebarThumbnails();
+      scheduleAutoSaveProject(600);
+      return;
+    }
+
+    const snapSrc = step6Src;
+    const snapImg1 = state.img1Canvas;
+    const snapMask = state.mergeFaceMask;
+    const snapOpts = { ...state.skinPost };
+
+    const workerRes = await Engine.runStep6SkinAsync({
+      inputFinalCanvas: snapSrc,
+      origImg1Canvas: snapImg1,
+      mergeFaceMask: snapMask,
+      origFaceMask1: state.faceMask1,
+      faceSamples: state.skinSamplesFace,
+      bodySamples: state.skinSamplesBody,
+      options: snapOpts,
+      generateMaskPreview: state.step6View === 'skin-mask',
+    });
+
+    if (!workerRes) return;
+    const latestSrc = state.imgDetailsCanvas || state.imgFinalCanvas;
+    if (latestSrc !== snapSrc || state.mergeFaceMask !== snapMask) {
+      Ops.releaseCanvas(workerRes.canvas);
+      if (workerRes.maskPreviewCanvas) Ops.releaseCanvas(workerRes.maskPreviewCanvas);
+      return;
+    }
+
+    _step6DraggingPreview = false;
+    dirtySteps[6] = false;
+    invalidateInspectOverlay();
+    setStateCanvas('_step6PreviewCanvas', null);
+    setStateCanvas('_step6PreviewMaskCanvas', null);
+    setStateCanvas('imgPostCanvas', workerRes.canvas);
+    setStateCanvas('skinMaskPreviewCanvas', workerRes.maskPreviewCanvas);
+    state.skinDiagnostics = workerRes.diagnostics;
+
+    syncViewportScene();
+    updateSidebarLiveValues();
+    updateSidebarThumbnails();
+    scheduleAutoSaveProject(600);
+  }
+
+  /**
    * Executes fast ~420px Stage 6 preview during active slider dragging (~8ms per frame).
    */
   function runStep6FastPreview() {
@@ -1359,7 +1867,11 @@
    */
   function recomputeStep5Outputs(markDownstream = true) {
     dirtySteps[5] = false;
+    if (Engine) Engine.bumpStageSeq(5);
+    releaseStep5PreviewCache();
+    releaseStep55PreviewCache();
     releaseStep6PreviewCache();
+    invalidateInspectOverlay();
     // Free previous Step 5 outputs BEFORE allocating new full-res canvas buffers
     setStateCanvas('imgFinalCanvas', null);
     setStateCanvas('imgFinalUnblendedCanvas', null);
@@ -1432,7 +1944,10 @@
    */
   function recomputeStep55Outputs(markDownstream = true, refreshMetrics = false) {
     dirtySteps[5.5] = false;
+    if (Engine) Engine.bumpStageSeq(5.5);
+    releaseStep55PreviewCache();
     releaseStep6PreviewCache();
+    invalidateInspectOverlay();
     setStateCanvas('imgDetailsCanvas', null);
 
     if (!state.imgFinalCanvas || !state.img1Canvas || !state.mergeFaceMask) {
@@ -1480,7 +1995,9 @@
    */
   function recomputeStep6Outputs() {
     dirtySteps[6] = false;
+    if (Engine) Engine.bumpStageSeq(6);
     _step6DraggingPreview = false;
+    invalidateInspectOverlay();
     setStateCanvas('_step6PreviewCanvas', null);
     setStateCanvas('_step6PreviewMaskCanvas', null);
     // Free previous Step 6 output buffers BEFORE allocating new canvases
@@ -1782,11 +2299,13 @@
         state.restoreBrushHardness,
         state.step55Tool === 'restore-erase'
       );
+      state._restoreMaskVersion++;
       _brushDirty = true;
       if (!_brushPatchRaf) {
         _brushPatchRaf = requestAnimationFrame(() => {
           _brushPatchRaf = 0;
-          recomputeStep55Outputs(true, false);
+          _step55DraggingPreview = true;
+          runStep55FastPreview();
           syncViewportScene();
         });
       }
@@ -1859,6 +2378,7 @@
     } else if (state.activeStep === 5.5 && state.prevRestoreOrigMask) {
       state.restoreOrigMask = state.prevRestoreOrigMask;
       state.prevRestoreOrigMask = null;
+      state._restoreMaskVersion++;
       recomputeStep55Outputs(true, false);
       syncAllUI();
       showToast('Pincelada anterior desfeita.');
@@ -2214,6 +2734,203 @@
   // Sync Viewport Scene & Stage Toolbar
   // ===========================================================================
 
+  // ===========================================================================
+  // Studio Pro UX Helpers (Heatmap/Zebra, 1-Tap Presets, Snapshots A/B/C)
+  // ===========================================================================
+
+  function ensureInspectionOverlay(activeCanvas) {
+    if (
+      state.inspectMode === 'off' ||
+      !StudioPro ||
+      !activeCanvas ||
+      !state.img1Canvas ||
+      !state.mergeFaceMask
+    ) {
+      return null;
+    }
+    const key = `${state.inspectMode}:${state.activeStep}:${state.detailPolish.grainStrength}:${state.detailPolish.sharpnessAdjust}:${state.detailPolish.relightStrength}:${state.detailPolish.ambientCastStrength}:${state._restoreMaskVersion}:${Math.round(state.skinPost.strength * 100)}:${state.skinPost.method}:${state.finalMerge.mode}:${state.finalMerge.radiusPx}`;
+    if (state._inspectOverlayCanvas && state._inspectOverlayKey === key) {
+      return state._inspectOverlayCanvas;
+    }
+    const ov = StudioPro.buildInspectionOverlayCanvas(
+      activeCanvas,
+      state.img1Canvas,
+      state.mergeFaceMask,
+      state.edtMergeInsideSq,
+      state.inspectMode
+    );
+    state._inspectOverlayKey = key;
+    setStateCanvas('_inspectOverlayCanvas', ov);
+    return state._inspectOverlayCanvas;
+  }
+
+  function applyStudioPreset(presetId) {
+    if (!StudioPro) return;
+    const preset = StudioPro.STUDIO_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    if (!state.imgFinalCanvas && state.img1Canvas && state.imgRefined && state.mergeFaceMask) {
+      ensureStepComputed(5);
+    }
+    state.detailPolish = { ...state.detailPolish, ...preset.detailPolish };
+    state.skinPost = { ...state.skinPost, ...preset.skinPost };
+    state.activePresetId = preset.id;
+    state.activeSnapshotSlot = null;
+
+    if (state.imgFinalCanvas) {
+      recomputeStep55Outputs(true, true);
+      if (state.activeStep === 6 || state.imgPostCanvas) {
+        recomputeStep6Outputs();
+      }
+    }
+    syncAllUI();
+    scheduleAutoSaveProject(500);
+    showToast(`${preset.icon} Preset "${preset.title}" aplicado!`);
+  }
+
+  function saveStudioSnapshot(slot) {
+    if (!StudioPro) return;
+    if (!state.imgFinalCanvas && state.img1Canvas && state.imgRefined && state.mergeFaceMask) {
+      ensureStepComputed(5);
+    }
+    const rec = StudioPro.createSnapshotRecord(slot, state);
+    state.studioSnapshots[slot] = rec;
+    state.activeSnapshotSlot = slot;
+    syncAllUI();
+    scheduleAutoSaveProject(400);
+    showToast(`📸 Snapshot ${slot} salvo!`);
+  }
+
+  function loadStudioSnapshot(slot) {
+    const snap = state.studioSnapshots[slot];
+    if (!snap) return;
+    const mergeChanged =
+      JSON.stringify(snap.finalMerge) !== JSON.stringify(state.finalMerge);
+    state.finalMerge = { ...state.finalMerge, ...snap.finalMerge };
+    state.detailPolish = { ...state.detailPolish, ...snap.detailPolish };
+    state.skinPost = { ...state.skinPost, ...snap.skinPost };
+    state.activePresetId = snap.activePresetId || null;
+    state.activeSnapshotSlot = slot;
+
+    if (state.img1Canvas && state.imgRefined && state.mergeFaceMask) {
+      if (mergeChanged || !state.imgFinalCanvas) {
+        recomputeStep5Outputs(true);
+      }
+      recomputeStep55Outputs(true, false);
+      recomputeStep6Outputs();
+    }
+    syncAllUI();
+    scheduleAutoSaveProject(400);
+    showToast(`⚡ Snapshot ${slot} carregado!`);
+  }
+
+  function clearStudioSnapshot(slot) {
+    state.studioSnapshots[slot] = null;
+    if (state.activeSnapshotSlot === slot) state.activeSnapshotSlot = null;
+    syncAllUI();
+    scheduleAutoSaveProject(400);
+  }
+
+  function renderStudioProPresetsCard(disabledAttr = '') {
+    if (!StudioPro) return '';
+    const chipsHtml = StudioPro.STUDIO_PRESETS.map(
+      (p) => `
+      <button type="button" class="preset-chip ${state.activePresetId === p.id ? 'active' : ''}" data-preset-id="${p.id}" ${disabledAttr}>
+        <span class="preset-chip-title">${p.icon} ${p.title}</span>
+        <span class="preset-chip-sub">${p.sub}</span>
+      </button>`
+    ).join('');
+    return `
+      <div class="panel-card studio-pro-card">
+        <div class="card-header">
+          <div class="card-title">🎬 Presets por Cenário (1 Toque)</div>
+          <span class="badge cyan">Pro UX</span>
+        </div>
+        <div class="preset-grid" id="studioPresetGrid">
+          ${chipsHtml}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderStudioSnapshotsCard(disabledAttr = '') {
+    if (!StudioPro) return '';
+    /** @type {('A' | 'B' | 'C')[]} */
+    const slots = ['A', 'B', 'C'];
+    const slotsHtml = slots
+      .map((s) => {
+        const snap = state.studioSnapshots[s];
+        const filled = Boolean(snap);
+        const active = state.activeSnapshotSlot === s;
+        const sub = StudioPro.formatSnapshotSub(snap);
+        return `
+          <div class="snap-slot-wrap">
+            <button type="button" class="snap-slot ${filled ? 'filled' : ''} ${active ? 'active' : ''}" data-snap-slot="${s}" ${disabledAttr} title="${
+          filled ? `Carregar versão ${s}` : `Salvar versão atual no slot ${s}`
+        }">
+              <span class="snap-slot-title">Snap ${s}</span>
+              <span class="snap-slot-sub">${sub}</span>
+            </button>
+            ${
+              filled
+                ? `<div class="snap-mini-actions">
+                    <button type="button" class="snap-mini-btn" data-snap-save="${s}" ${disabledAttr} title="Sobrescrever ${s}">💾</button>
+                    <button type="button" class="snap-mini-btn" data-snap-clear="${s}" ${disabledAttr} title="Limpar ${s}">×</button>
+                  </div>`
+                : ''
+            }
+          </div>`;
+      })
+      .join('');
+    return `
+      <div class="panel-card studio-pro-card">
+        <div class="card-header">
+          <div class="card-title">📌 Snapshots A / B / C</div>
+          <span class="badge">Comparar variações</span>
+        </div>
+        <div class="snap-grid" id="studioSnapGrid">
+          ${slotsHtml}
+        </div>
+      </div>
+    `;
+  }
+
+  function bindStudioProControls() {
+    document.querySelectorAll('#studioPresetGrid [data-preset-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const pid = btn.getAttribute('data-preset-id');
+        if (pid) applyStudioPreset(pid);
+      });
+    });
+
+    document.querySelectorAll('#studioSnapGrid [data-snap-slot]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const s = /** @type {'A' | 'B' | 'C'} */ (btn.getAttribute('data-snap-slot'));
+        if (!s) return;
+        if (state.studioSnapshots[s]) {
+          loadStudioSnapshot(s);
+        } else {
+          saveStudioSnapshot(s);
+        }
+      });
+    });
+
+    document.querySelectorAll('#studioSnapGrid [data-snap-save]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const s = /** @type {'A' | 'B' | 'C'} */ (btn.getAttribute('data-snap-save'));
+        if (s) saveStudioSnapshot(s);
+      });
+    });
+
+    document.querySelectorAll('#studioSnapGrid [data-snap-clear]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const s = /** @type {'A' | 'B' | 'C'} */ (btn.getAttribute('data-snap-clear'));
+        if (s) clearStudioSnapshot(s);
+      });
+    });
+  }
+
   function syncViewportScene() {
     const rs = viewport.renderState;
     rs.onionCanvas = null;
@@ -2433,7 +3150,11 @@
       stageHintText.textContent =
         'Etapa 4: Cole (Ctrl+V) o resultado da IA e ajuste posição/escala se necessário para isolar (face + bordas precisas).';
     } else if (state.activeStep === 5) {
-      if (!state.imgFinalCanvas) {
+      const activeFinal =
+        _step5DraggingPreview && state._step5PreviewCanvas
+          ? state._step5PreviewCanvas
+          : state.imgFinalCanvas;
+      if (!activeFinal) {
         viewport.mode = 'view';
         rs.primaryCanvas = state.imgMergeCanvas || null;
         rs.emptyHintTitle = 'Importe (face + bordas precisas) na Etapa 4 para gerar a imagemFinal';
@@ -2444,33 +3165,49 @@
         rs.badges.push({ x: W * 0.5, y: 28, text: '👁️ ORIGINAL (imagem1)', color: '#f59e0b' });
       } else if (state.step5View === 'compare-raw' && state.imgFinalUnblendedCanvas) {
         viewport.mode = 'compare';
-        rs.primaryCanvas = state.imgFinalCanvas;
+        rs.primaryCanvas = activeFinal;
         rs.compareBeforeCanvas = state.imgFinalUnblendedCanvas;
         rs.compareLabelBefore = 'Antes: Corte Seco (Sem Suavização)';
         rs.compareLabelAfter = 'Depois: Merge & Tom de Pele';
         rs.compareRatio = state.compareRatio;
       } else if (state.step5View === 'compare-merge' && state.imgMergeCanvas) {
         viewport.mode = 'compare';
-        rs.primaryCanvas = state.imgFinalCanvas;
+        rs.primaryCanvas = activeFinal;
         rs.compareBeforeCanvas = state.imgMergeCanvas;
         rs.compareLabelBefore = 'Antes: imagemMerge';
         rs.compareLabelAfter = 'Depois: imagemFinal';
         rs.compareRatio = state.compareRatio;
       } else if (state.step5View === 'compare-img1' && state.img1Canvas) {
         viewport.mode = 'compare';
-        rs.primaryCanvas = state.imgFinalCanvas;
+        rs.primaryCanvas = activeFinal;
         rs.compareBeforeCanvas = state.img1Canvas;
         rs.compareLabelBefore = 'Antes: imagem1';
         rs.compareLabelAfter = 'Depois: imagemFinal';
         rs.compareRatio = state.compareRatio;
       } else {
         viewport.mode = 'pan';
-        rs.primaryCanvas = state.imgFinalCanvas;
+        rs.primaryCanvas = activeFinal;
+      }
+      if (activeFinal && !state.flickerActive && state.inspectMode !== 'off') {
+        const inspOv = ensureInspectionOverlay(activeFinal);
+        if (inspOv) {
+          rs.maskOverlayCanvas = inspOv;
+          rs.showMaskOverlay = true;
+          rs.badges.push({
+            x: W * 0.5,
+            y: 28,
+            text: state.inspectMode === 'heatmap' ? '🔥 Heatmap ΔE (Costura)' : '🦓 Zebra de Borda',
+            color: state.inspectMode === 'heatmap' ? '#f97316' : '#22d3ee',
+          });
+        }
       }
       stageHintText.textContent =
         'Etapa 5: Escolha a técnica de merge à direita ou avance para a Etapa 5.5 (Ajustar Detalhes) • Segure F para piscar A/B.';
     } else if (state.activeStep === 5.5) {
-      const detailsCanvas = state.imgDetailsCanvas || state.imgFinalCanvas;
+      const detailsCanvas =
+        _step55DraggingPreview && state._step55PreviewCanvas
+          ? state._step55PreviewCanvas
+          : state.imgDetailsCanvas || state.imgFinalCanvas;
       const isRestoreBrush =
         state.step55Tool === 'restore-add' || state.step55Tool === 'restore-erase';
       if (!detailsCanvas || !state.imgFinalCanvas) {
@@ -2507,6 +3244,19 @@
       } else {
         viewport.mode = 'pan';
         rs.primaryCanvas = detailsCanvas;
+      }
+      if (detailsCanvas && state.imgFinalCanvas && !state.flickerActive && !isRestoreBrush && state.inspectMode !== 'off') {
+        const inspOv = ensureInspectionOverlay(detailsCanvas);
+        if (inspOv) {
+          rs.maskOverlayCanvas = inspOv;
+          rs.showMaskOverlay = true;
+          rs.badges.push({
+            x: W * 0.5,
+            y: 28,
+            text: state.inspectMode === 'heatmap' ? '🔥 Heatmap ΔE (Costura)' : '🦓 Zebra de Borda',
+            color: state.inspectMode === 'heatmap' ? '#f97316' : '#22d3ee',
+          });
+        }
       }
       stageHintText.textContent = isRestoreBrush
         ? 'Pincel Restaurar Original: pinte sobre a imagem para revelar fios/acessórios da imagem1 (ou apague para reverter). Segure F para piscar A/B.'
@@ -2589,6 +3339,20 @@
       } else {
         viewport.mode = isSampling ? 'sample' : 'pan';
         rs.primaryCanvas = postCanvas;
+      }
+
+      if (postCanvas && prePostCanvas && !state.flickerActive && state.step6View !== 'skin-mask' && state.inspectMode !== 'off') {
+        const inspOv = ensureInspectionOverlay(postCanvas);
+        if (inspOv) {
+          rs.maskOverlayCanvas = inspOv;
+          rs.showMaskOverlay = true;
+          rs.badges.push({
+            x: W * 0.5,
+            y: 28,
+            text: state.inspectMode === 'heatmap' ? '🔥 Heatmap ΔE (Costura)' : '🦓 Zebra de Borda',
+            color: state.inspectMode === 'heatmap' ? '#f97316' : '#22d3ee',
+          });
+        }
       }
 
       if (state.step6Tool === 'sample-face') {
@@ -2688,9 +3452,11 @@
      * @param {string} label
      * @param {boolean} active
      * @param {() => void} onClick
+     * @param {string} [id]
      */
-    const addPill = (label, active, onClick) => {
+    const addPill = (label, active, onClick, id = '') => {
       const b = document.createElement('button');
+      if (id) b.id = id;
       b.className = `tool-pill${active ? ' active' : ''}`;
       b.textContent = label;
       b.addEventListener('click', onClick);
@@ -2902,12 +3668,23 @@
         syncViewportScene();
         renderStageToolbar();
       });
-      addPill('↔ vs imagem1', state.step5View === 'compare-img1', () => {
-        state.step5View = 'compare-img1';
+      addPill('◧ Cortina A/B', state.step5View === 'compare-img1', () => {
+        state.step5View = state.step5View === 'compare-img1' ? 'final' : 'compare-img1';
         syncViewportScene();
         renderStageToolbar();
-      });
+        renderSidebar();
+      }, 'pillCurtain5');
       if (state.img1Canvas && state.imgFinalCanvas) {
+        addPill('🔥 Heatmap ΔE', state.inspectMode === 'heatmap', () => {
+          state.inspectMode = state.inspectMode === 'heatmap' ? 'off' : 'heatmap';
+          syncViewportScene();
+          renderStageToolbar();
+        }, 'pillInspectHeatmap');
+        addPill('🦓 Zebra Borda', state.inspectMode === 'zebra', () => {
+          state.inspectMode = state.inspectMode === 'zebra' ? 'off' : 'zebra';
+          syncViewportScene();
+          renderStageToolbar();
+        }, 'pillInspectZebra');
         const fp5 = document.createElement('button');
         fp5.className = `tool-pill${state.flickerActive ? ' active flicker-active' : ''}`;
         fp5.textContent = '👁️ Piscar A/B';
@@ -2947,13 +3724,24 @@
         syncViewportScene();
         renderStageToolbar();
       });
-      addPill('↔ vs imagem1', state.step55View === 'compare-img1', () => {
+      addPill('◧ Cortina A/B', state.step55View === 'compare-img1', () => {
         state.step55Tool = 'pan';
-        state.step55View = 'compare-img1';
+        state.step55View = state.step55View === 'compare-img1' ? 'details' : 'compare-img1';
         syncViewportScene();
         renderStageToolbar();
-      });
+        renderSidebar();
+      }, 'pillCurtain55');
       if (state.img1Canvas && state.imgFinalCanvas) {
+        addPill('🔥 Heatmap ΔE', state.inspectMode === 'heatmap', () => {
+          state.inspectMode = state.inspectMode === 'heatmap' ? 'off' : 'heatmap';
+          syncViewportScene();
+          renderStageToolbar();
+        }, 'pillInspectHeatmap');
+        addPill('🦓 Zebra Borda', state.inspectMode === 'zebra', () => {
+          state.inspectMode = state.inspectMode === 'zebra' ? 'off' : 'zebra';
+          syncViewportScene();
+          renderStageToolbar();
+        }, 'pillInspectZebra');
         const fp55 = document.createElement('button');
         fp55.className = `tool-pill${state.flickerActive ? ' active flicker-active' : ''}`;
         fp55.textContent = '👁️ Piscar A/B';
@@ -2972,6 +3760,11 @@
         state.step6View = 'compare-pre';
         syncAllUI();
       });
+      addPill('◧ Cortina A/B', state.step6View === 'compare-img1' && state.step6Tool === 'pan', () => {
+        state.step6Tool = 'pan';
+        state.step6View = state.step6View === 'compare-img1' ? 'post' : 'compare-img1';
+        syncAllUI();
+      }, 'pillCurtain6');
       addPill('👁 Mapa de Pele', state.step6View === 'skin-mask', () => {
         state.step6View = 'skin-mask';
         if (!state.skinMaskPreviewCanvas && state.imgFinalCanvas) {
@@ -3010,6 +3803,16 @@
         });
       }
       if (state.img1Canvas && state.imgPostCanvas) {
+        addPill('🔥 Heatmap ΔE', state.inspectMode === 'heatmap', () => {
+          state.inspectMode = state.inspectMode === 'heatmap' ? 'off' : 'heatmap';
+          syncViewportScene();
+          renderStageToolbar();
+        }, 'pillInspectHeatmap');
+        addPill('🦓 Zebra Borda', state.inspectMode === 'zebra', () => {
+          state.inspectMode = state.inspectMode === 'zebra' ? 'off' : 'zebra';
+          syncViewportScene();
+          renderStageToolbar();
+        }, 'pillInspectZebra');
         const fp6 = document.createElement('button');
         fp6.className = `tool-pill${state.flickerActive ? ' active flicker-active' : ''}`;
         fp6.textContent = '👁️ Piscar A/B';
@@ -4258,23 +5061,21 @@
   }
 
   let _step5RafPending = false;
-  let _step5DebounceTimer = 0;
   function scheduleStep5LiveUpdate() {
+    _step5DraggingPreview = true;
     updateSidebarLiveValues();
-    if (isLowMemMobile()) {
-      clearTimeout(_step5DebounceTimer);
-      _step5DebounceTimer = window.setTimeout(() => {
-        recomputeStep5Outputs();
-        syncViewportScene();
-      }, 180);
-      return;
-    }
+    clearTimeout(_step5CommitTimer);
+    _step5CommitTimer = window.setTimeout(() => {
+      commitStep5FullResAsync().catch(() => {});
+    }, 320);
     if (_step5RafPending) return;
     _step5RafPending = true;
     requestAnimationFrame(() => {
       _step5RafPending = false;
-      recomputeStep5Outputs();
+      if (!_step5DraggingPreview) return;
+      runStep5FastPreview();
       syncViewportScene();
+      updateSidebarLiveValues();
     });
   }
 
@@ -4405,7 +5206,10 @@
       <div class="panel-card">
         <div class="card-header">
           <div class="card-title">Comparar &amp; Avançar</div>
-          <button class="btn btn-xs" id="btnSbFlicker5" ${disabledAttr} title="Segure ou toque para piscar com imagem1 original (Tecla F)">👁️ Piscar A/B</button>
+          <div style="display:flex;gap:4px;align-items:center">
+            <button class="btn btn-xs ${state.step5View === 'compare-img1' ? 'btn-primary' : ''}" id="btnSbCurtain5" ${disabledAttr} title="Cortina deslizante A/B (imagem1 × Resultado)">◧ Cortina</button>
+            <button class="btn btn-xs" id="btnSbFlicker5" ${disabledAttr} title="Segure ou toque para piscar com imagem1 original (Tecla F)">👁️ Piscar A/B</button>
+          </div>
         </div>
         <div class="segmented">
           <button class="seg-btn ${state.step5View === 'final' ? 'active' : ''}" id="segCmpNone">Final</button>
@@ -4421,6 +5225,10 @@
 
     bindCopyDownload('copyImgFinal', 'dlImgFinal', () => state.imgFinalCanvas, 'imagemFinal.png');
     bindFlickerControl(document.getElementById('btnSbFlicker5'), true);
+    document.getElementById('btnSbCurtain5')?.addEventListener('click', () => {
+      state.step5View = state.step5View === 'compare-img1' ? 'final' : 'compare-img1';
+      syncAllUI();
+    });
 
     document.getElementById('sbNextTo55')?.addEventListener('click', () => {
       navigateToStep(5.5);
@@ -4448,9 +5256,7 @@
       scheduleStep5LiveUpdate();
     });
     rngRadius?.addEventListener('change', () => {
-      recomputeStep5Outputs();
-      syncViewportScene();
-      updateSidebarThumbnails();
+      commitStep5FullResAsync().catch(() => {});
     });
 
     const rngPoisson = /** @type {HTMLInputElement | null} */ (document.getElementById('rngPoissonReach'));
@@ -4459,9 +5265,7 @@
       scheduleStep5LiveUpdate();
     });
     rngPoisson?.addEventListener('change', () => {
-      recomputeStep5Outputs();
-      syncViewportScene();
-      updateSidebarThumbnails();
+      commitStep5FullResAsync().catch(() => {});
     });
 
     const rngColor = /** @type {HTMLInputElement | null} */ (document.getElementById('rngColorMatch'));
@@ -4474,9 +5278,7 @@
       scheduleStep5LiveUpdate();
     });
     rngColor?.addEventListener('change', () => {
-      recomputeStep5Outputs();
-      syncViewportScene();
-      updateSidebarThumbnails();
+      commitStep5FullResAsync().catch(() => {});
     });
 
     const chkSkin = /** @type {HTMLInputElement | null} */ (document.getElementById('chkPrioritizeSkin'));
@@ -4517,11 +5319,17 @@
 
   let _step55Raf = 0;
   function scheduleStep55Update() {
+    _step55DraggingPreview = true;
     updateSidebarLiveValues();
+    clearTimeout(_step55CommitTimer);
+    _step55CommitTimer = window.setTimeout(() => {
+      commitStep55FullResAsync().catch(() => {});
+    }, 260);
     if (_step55Raf) return;
     _step55Raf = requestAnimationFrame(() => {
       _step55Raf = 0;
-      recomputeStep55Outputs(true, false);
+      if (!_step55DraggingPreview) return;
+      runStep55FastPreview();
       syncViewportScene();
       updateSidebarLiveValues();
     });
@@ -4540,6 +5348,7 @@
         <div class="card-header">
           <div class="card-title">5.5 Ajustar Detalhes</div>
           <div style="display:flex;gap:4px;align-items:center">
+            <button class="btn btn-xs ${state.step55View === 'compare-img1' ? 'btn-primary' : ''}" id="btnSbCurtain55" ${disabledAttr} title="Cortina deslizante A/B">◧ Cortina</button>
             <button class="btn btn-xs" id="btnSbFlicker55" ${disabledAttr} title="Segure ou toque para piscar com imagem1 original (Tecla F)">👁️ A/B</button>
             <span class="badge cyan">${dimText}</span>
           </div>
@@ -4631,12 +5440,21 @@
         </div>
       </div>
 
+      ${renderStudioProPresetsCard(disabledAttr)}
+      ${renderStudioSnapshotsCard(disabledAttr)}
+
       <button class="btn btn-primary btn-block" id="sbNextTo6" ${disabledAttr}>
         Ir para Etapa 6: Pós-Processamento (Igualar Pele) →
       </button>
     `;
 
     bindFlickerControl(document.getElementById('btnSbFlicker55'), true);
+    document.getElementById('btnSbCurtain55')?.addEventListener('click', () => {
+      state.step55Tool = 'pan';
+      state.step55View = state.step55View === 'compare-img1' ? 'details' : 'compare-img1';
+      syncAllUI();
+    });
+    bindStudioProControls();
 
     document.getElementById('btnAutoMatchDetails')?.addEventListener('click', () => {
       if (!state.imgFinalCanvas || !state.img1Canvas || !state.mergeFaceMask) return;
@@ -4676,10 +5494,7 @@
         scheduleStep55Update();
       });
       el?.addEventListener('change', () => {
-        recomputeStep55Outputs(true, false);
-        syncViewportScene();
-        updateSidebarThumbnails();
-        scheduleAutoSaveProject(500);
+        commitStep55FullResAsync().catch(() => {});
       });
     };
 
@@ -4710,6 +5525,7 @@
     document.getElementById('btnDetClearBrush')?.addEventListener('click', () => {
       state.prevRestoreOrigMask = state.restoreOrigMask ? new Uint8Array(state.restoreOrigMask) : null;
       state.restoreOrigMask = null;
+      state._restoreMaskVersion++;
       recomputeStep55Outputs(true, false);
       syncAllUI();
     });
@@ -4720,16 +5536,6 @@
   }
 
   let _step6RafPending = false;
-  let _step6CommitTimer = 0;
-  function commitStep6FullRes() {
-    clearTimeout(_step6CommitTimer);
-    _step6DraggingPreview = false;
-    recomputeStep6Outputs();
-    syncViewportScene();
-    updateSidebarLiveValues();
-    updateSidebarThumbnails();
-    scheduleAutoSaveProject(600);
-  }
 
   function scheduleStep6LiveUpdate() {
     _step6DraggingPreview = true;
@@ -4990,6 +5796,7 @@
         </div>
 
         <div class="btn-row">
+          <button class="btn btn-sm ${state.step6View === 'compare-img1' ? 'btn-primary' : ''}" id="btnSbCurtain6" ${disabledAttr} title="Cortina deslizante A/B">◧ Cortina</button>
           <button class="btn btn-sm" id="btnSbFlicker6" ${disabledAttr} title="Segure ou toque para piscar com imagem1 original (Tecla F)">👁️ A/B</button>
           <button class="btn btn-emerald btn-sm" style="flex:1" id="copyImgPost" ${disabledAttr}>
             📋 Copiar Final
@@ -5010,9 +5817,18 @@
           ${subtabHtml}
         </div>
       </div>
+
+      ${renderStudioProPresetsCard(disabledAttr)}
+      ${renderStudioSnapshotsCard(disabledAttr)}
     `;
 
     bindFlickerControl(document.getElementById('btnSbFlicker6'), true);
+    document.getElementById('btnSbCurtain6')?.addEventListener('click', () => {
+      state.step6Tool = 'pan';
+      state.step6View = state.step6View === 'compare-img1' ? 'post' : 'compare-img1';
+      syncAllUI();
+    });
+    bindStudioProControls();
     bindCopyDownload(
       'copyImgPost',
       'dlImgPost',
@@ -7396,6 +8212,8 @@
           skinPost: { ...state.skinPost },
           skinSamplesFace: state.skinSamplesFace.slice(),
           skinSamplesBody: state.skinSamplesBody.slice(),
+          studioSnapshots: state.studioSnapshots ? { ...state.studioSnapshots } : { A: null, B: null, C: null },
+          activePresetId: state.activePresetId || null,
           img1Name: state.img1.name || 'imagem1.png',
           img2Name: state.img2 ? state.img2.name : '',
           refinedName: state.imgRefined ? state.imgRefined.name : '',
@@ -7565,6 +8383,16 @@
       if (m.skinPost) state.skinPost = { ...state.skinPost, ...m.skinPost };
       state.skinSamplesFace = Array.isArray(m.skinSamplesFace) ? m.skinSamplesFace : [];
       state.skinSamplesBody = Array.isArray(m.skinSamplesBody) ? m.skinSamplesBody : [];
+      state.studioSnapshots =
+        m.studioSnapshots && typeof m.studioSnapshots === 'object'
+          ? {
+              A: m.studioSnapshots.A || null,
+              B: m.studioSnapshots.B || null,
+              C: m.studioSnapshots.C || null,
+            }
+          : { A: null, B: null, C: null };
+      state.activePresetId = m.activePresetId || null;
+      state.activeSnapshotSlot = null;
 
       /** @type {1 | 2 | 3 | 4 | 5 | 5.5 | 6} */
       const savedStep =
@@ -7899,6 +8727,45 @@
               <button class="btn btn-sm btn-ghost" id="btnSetClearHist">🗑 Limpar Histórico</button>
             </div>
           </section>
+
+          <section class="settings-section" id="engineStatusSection" style="grid-column: 1 / -1">
+            <div class="settings-section-title">
+              <span>⚡ Motor de Performance &amp; PWA Offline</span>
+              <span class="badge emerald">Zero Travamentos</span>
+            </div>
+            ${(() => {
+              const es = Engine ? Engine.getEngineStatus() : { workerReady: false, webgl2Ready: false, proxyEnabled: false, pwaStatus: 'unavailable' };
+              const pwaLabel =
+                es.pwaStatus === 'active'
+                  ? 'Pronto Offline'
+                  : es.pwaStatus === 'registering'
+                  ? 'Instalando Cache...'
+                  : 'Local / Sem SW';
+              return `
+                <div class="engine-status-grid">
+                  <div class="engine-pill ${es.workerReady ? 'ok' : 'warn'}">
+                    <span class="engine-pill-name">Web Worker (Etapas 5 / 5.5 / 6)</span>
+                    <span class="engine-pill-val">${es.workerReady ? 'Ativo (Multi-Thread)' : 'Fallback CPU'}</span>
+                  </div>
+                  <div class="engine-pill ${es.webgl2Ready ? 'ok' : 'warn'}">
+                    <span class="engine-pill-name">WebGL2 GPU Shader (Etapa 5.5)</span>
+                    <span class="engine-pill-val">${es.webgl2Ready ? 'Ativo (Hardware GPU)' : 'Fallback Proxy CPU'}</span>
+                  </div>
+                  <div class="engine-pill ok">
+                    <span class="engine-pill-name">Proxy Workflow (Arrasto Sliders)</span>
+                    <span class="engine-pill-val">Ativo (~460-640px • 60 FPS)</span>
+                  </div>
+                  <div class="engine-pill ${es.pwaStatus === 'active' ? 'ok' : 'warn'}">
+                    <span class="engine-pill-name">PWA Offline (App + Modelos IA)</span>
+                    <span class="engine-pill-val" id="pwaStatusText">${pwaLabel}</span>
+                  </div>
+                </div>
+              `;
+            })()}
+            <div class="btn-row" style="margin-top:6px">
+              <button class="btn btn-sm btn-ghost" id="btnClearPwaCache">🧹 Limpar cache offline (PWA)</button>
+            </div>
+          </section>
         </div>
       </div>
     `;
@@ -7986,6 +8853,21 @@
       );
     });
 
+    document.getElementById('btnClearPwaCache')?.addEventListener('click', async () => {
+      try {
+        if ('caches' in window) {
+          const keys = await caches.keys();
+          await Promise.all(keys.map((k) => caches.delete(k)));
+        }
+        if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+          navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_CACHES' });
+        }
+        showToast('Cache offline (PWA / IA) limpo!');
+      } catch (_) {
+        showToast('Não foi possível limpar o cache offline.', true);
+      }
+    });
+
     document.getElementById('btnSetClearHist')?.addEventListener('click', async () => {
       if (!Storage) return;
       if (!confirm('Apagar TODOS os projetos salvos no histórico em disco?')) return;
@@ -8009,7 +8891,16 @@
     state.img1 = null;
     state.img1DensityInfo = null;
     state.img2DensityResult = null;
+    releaseStep5PreviewCache();
+    releaseStep55PreviewCache();
     releaseStep6PreviewCache();
+    invalidateInspectOverlay();
+    state.inspectMode = 'off';
+    state.studioSnapshots = { A: null, B: null, C: null };
+    state.activeSnapshotSlot = null;
+    state.activePresetId = null;
+    state._restoreMaskVersion = 0;
+    if (Engine) Engine.releaseWebGLResources();
     setStateCanvas('img1Canvas', null);
     state.selection1 = null;
     state.prevSelection1 = null;
@@ -8258,6 +9149,26 @@
   initEyeCalibrateModal();
 
   (async () => {
+    if (
+      typeof navigator !== 'undefined' &&
+      'serviceWorker' in navigator &&
+      (location.protocol === 'https:' ||
+        location.hostname === 'localhost' ||
+        location.hostname === '127.0.0.1')
+    ) {
+      if (Engine) Engine.setPwaStatus('registering');
+      navigator.serviceWorker
+        .register('./sw.js')
+        .then(() => {
+          if (Engine) Engine.setPwaStatus('active');
+        })
+        .catch(() => {
+          if (Engine) Engine.setPwaStatus('unavailable');
+        });
+    } else if (Engine) {
+      Engine.setPwaStatus('local');
+    }
+
     if (Storage) {
       try {
         state.appSettings = await Storage.loadSettings(DEFAULT_SETTINGS);

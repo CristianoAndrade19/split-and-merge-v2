@@ -1082,4 +1082,4 @@
   global.SplitMergeSeam = {
     mergeFinalAdvanced,
   };
-})(window);
+})(typeof self !== 'undefined' ? self : window);

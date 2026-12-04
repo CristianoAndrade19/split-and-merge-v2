@@ -1607,11 +1607,12 @@
       const top = this.imageToScreen(splitImgX, 0);
       const bot = this.imageToScreen(splitImgX, this.docH);
 
+      const activeDrag = this.dragAction === 'compare';
       ctx.save();
-      ctx.strokeStyle = '#ffffff';
+      ctx.strokeStyle = activeDrag ? '#22d3ee' : '#ffffff';
       ctx.lineWidth = coarse ? 2.5 : 2;
-      ctx.shadowColor = 'rgba(0,0,0,0.7)';
-      ctx.shadowBlur = 6;
+      ctx.shadowColor = activeDrag ? 'rgba(34,211,238,0.65)' : 'rgba(0,0,0,0.7)';
+      ctx.shadowBlur = 8;
       ctx.beginPath();
       ctx.moveTo(top.x, top.y);
       ctx.lineTo(bot.x, bot.y);
@@ -1619,18 +1620,34 @@
 
       const midY = Math.max(64, Math.min(vh - 36, (top.y + bot.y) * 0.5));
       const knobR = coarse ? 20 : 15;
-      ctx.fillStyle = '#0f172a';
+      ctx.fillStyle = activeDrag ? '#082f49' : '#0f172a';
       ctx.beginPath();
       ctx.arc(top.x, midY, knobR, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
 
       ctx.shadowBlur = 0;
-      ctx.fillStyle = '#f8fafc';
+      ctx.fillStyle = activeDrag ? '#67e8f9' : '#f8fafc';
       ctx.font = coarse ? '700 15px system-ui, sans-serif' : '700 12px system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText('↔', top.x, midY);
+
+      // Percentage readout badge directly under the compare knob
+      const pct = Math.round(this.renderState.compareRatio * 100);
+      ctx.font = '700 10px system-ui, sans-serif';
+      const pctTxt = `${pct}%`;
+      const pw = Math.max(34, ctx.measureText(pctTxt).width + 10);
+      const py = Math.min(vh - 18, midY + knobR + 13);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+      ctx.strokeStyle = activeDrag ? 'rgba(34, 211, 238, 0.85)' : 'rgba(255, 255, 255, 0.35)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(top.x - pw * 0.5, py - 9, pw, 18, 999);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillText(pctTxt, top.x, py + 0.5);
 
       // Corner compare labels clamped neatly inside viewport
       const docTL = this.imageToScreen(0, 0);
