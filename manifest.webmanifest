@@ -1,7 +1,7 @@
 {
   "name": "Split & Merge Studio — Corpo + Face",
   "short_name": "S&M Studio",
-  "description": "Estúdio avançado de troca e fusão facial com precisão geométrica, IA MediaPipe, Worker/WebGL2 e pós-processamento científico de pele.",
+  "description": "Editor local de composição facial, alinhamento, máscaras e ajuste de pele, com modelos de IA incluídos e preparação para uso offline.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

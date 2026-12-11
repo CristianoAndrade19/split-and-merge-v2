@@ -4,6 +4,10 @@
 (function (global) {
   'use strict';
 
+  function localApiRequest(path, options) {
+    return global.SplitMergeLocalApi ? global.SplitMergeLocalApi.request(path, options) : fetch(path, options);
+  }
+
   /**
    * @param {number} w
    * @param {number} h
@@ -134,7 +138,7 @@
    *
    * @param {Blob} blob
    * @param {string} [name]
-   * @param {{ maxEdge?: number }} [opts]
+   * @param {{ maxEdge?: number, originalBytes?: any }} [opts]
    * @returns {Promise<LoadedImage>}
    */
   async function loadImageFromBlob(blob, name = 'imagem.png', opts = {}) {
@@ -143,6 +147,7 @@
     }
 
     const img = await decodeBlobToImage(blob);
+    const originalBytes = opts.originalBytes || await blobToBytesFast(blob);
     const w = img.naturalWidth || img.width;
     const h = img.naturalHeight || img.height;
     const maxEdge = opts && Number(opts.maxEdge) > 0 ? Number(opts.maxEdge) : 0;
@@ -165,22 +170,10 @@
         img.src = '';
       } catch (_) {}
 
-      let hasAlpha = false;
-      if (ctx && (blob.type === 'image/png' || blob.type === 'image/webp' || !blob.type)) {
-        try {
-          const data = ctx.getImageData(0, 0, tw, th).data;
-          const stride = 64; // sample every 16 pixels (16 * 4 bytes)
-          for (let i = 3; i < data.length; i += stride) {
-            if (data[i] < 252) {
-              hasAlpha = true;
-              break;
-            }
-          }
-        } catch (_) {}
-      }
-
-      const outType = hasAlpha ? 'image/png' : 'image/jpeg';
-      const outQuality = hasAlpha ? undefined : 0.93;
+      // A lossless editing proxy preserves even isolated transparent pixels.
+      // Keep compressed original bytes independently for full-resolution export.
+      const outType = 'image/png';
+      const outQuality = undefined;
       const smallBlob = await new Promise((resolve) => {
         try {
           c.toBlob((b) => resolve(b || null), outType, outQuality);
@@ -199,6 +192,7 @@
           height: smallImg.naturalHeight || smallImg.height || th,
           name,
           _diskBytes,
+          _originalBytes: originalBytes,
           _wasDownscaled: true,
           _origWidth: w,
           _origHeight: h,
@@ -206,26 +200,28 @@
       }
       // Fallback if toBlob returned null unexpectedly
       const redecoded = await decodeBlobToImage(blob);
-      const _diskBytes = await blobToBytesFast(blob);
+      const _diskBytes = originalBytes;
       return {
         img: redecoded,
         width: w,
         height: h,
         name,
         _diskBytes,
+        _originalBytes: originalBytes,
         _wasDownscaled: false,
         _origWidth: w,
         _origHeight: h,
       };
     }
 
-    const _diskBytes = await blobToBytesFast(blob);
+    const _diskBytes = originalBytes;
     return {
       img,
       width: w,
       height: h,
       name,
       _diskBytes,
+      _originalBytes: originalBytes,
       _wasDownscaled: false,
       _origWidth: w,
       _origHeight: h,
@@ -1188,9 +1184,9 @@
     const dataUrl = canvas.toDataURL('image/png');
 
     try {
-      const resp = await fetch('/api/save-image', {
+      const resp = await localApiRequest('/api/save-image', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-SplitMerge-Request': '1' },
         body: JSON.stringify({ filename: cleanName, folder, dataUrl }),
       });
       if (resp.ok) {
@@ -1219,7 +1215,7 @@
    */
   async function getDataFolders() {
     try {
-      const resp = await fetch('/api/data-folders');
+      const resp = await localApiRequest('/api/data-folders', { headers: { 'X-SplitMerge-Request': '1' } });
       if (resp.ok) {
         return await resp.json();
       }
@@ -1233,7 +1229,11 @@
    */
   async function openDataFolder(folder = '') {
     try {
-      await fetch(`/api/open-data-folder?folder=${encodeURIComponent(folder)}`);
+      const resp = await localApiRequest(`/api/open-data-folder?folder=${encodeURIComponent(folder)}`, {
+        method: 'POST',
+        headers: { 'X-SplitMerge-Request': '1' },
+      });
+      if (!resp.ok) throw new Error('Não foi possível abrir a pasta local.');
     } catch (e) {}
   }
 

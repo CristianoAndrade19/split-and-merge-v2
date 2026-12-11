@@ -1,119 +1,88 @@
-// Split & Merge Studio — Offline Service Worker (v4.0)
-const APP_CACHE = 'sm-studio-v4.0';
-const AI_CACHE = 'sm-mediapipe-v1';
+// Split & Merge Studio: shell updates plus explicitly verified offline preparation.
+const VERSION = '4.1.0';
+const APP_CACHE = `sm-studio-shell-${VERSION}`;
+const VERIFIED_CACHE = `sm-studio-verified-${VERSION}`;
+const MODEL_CACHE = 'sm-mediapipe-local-0.10.18-models-v1';
+const MANIFEST_URL = new URL('./assets/app-manifest.json', self.location.href).href;
+const SCOPE_URL = new URL('./', self.location.href);
 
-const APP_ASSETS = [
-  './',
-  './index.html',
-  './css/styles.css',
-  './manifest.webmanifest',
-  './assets/icon.svg',
-  './js/types.js',
-  './js/geometry.js',
-  './js/imageOps.js',
-  './js/seamMerge.js',
-  './js/skinMatch.js',
-  './js/detailPolish.js',
-  './js/viewport.js',
-  './js/prompts.js',
-  './js/storage.js',
-  './js/faceSegmenter.js',
-  './js/engineBridge.js',
-  './js/computeWorker.js',
-  './js/studioPro.js',
-  './js/app.js',
-];
+async function getManifest() {
+  const response = await fetch(MANIFEST_URL, { cache: 'no-store' });
+  if (!response.ok) throw new Error('Offline manifest unavailable');
+  const manifest = await response.clone().json();
+  if (manifest.version !== VERSION || !Array.isArray(manifest.assets)) throw new Error('Invalid offline manifest');
+  return { manifest, response };
+}
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches
-      .open(APP_CACHE)
-      .then((cache) =>
-        Promise.allSettled(
-          APP_ASSETS.map((url) => cache.add(new Request(url, { cache: 'reload' })).catch(() => null))
-        )
-      )
-      .then(() => self.skipWaiting())
-  );
+  event.waitUntil((async () => {
+    const cache = await caches.open(APP_CACHE);
+    const { manifest, response } = await getManifest();
+    const shell = manifest.assets.filter((asset) => !asset.path.startsWith('assets/vendor/'));
+    // Fail installation if a shell dependency is missing, retaining the previous worker.
+    for (const asset of shell) {
+      const url = new URL(asset.path, SCOPE_URL).href;
+      const result = await fetch(url, { cache: 'no-store' });
+      if (!result.ok) throw new Error(`Missing app asset: ${asset.path}`);
+      await cache.put(url, result);
+    }
+    await cache.put(MANIFEST_URL, response);
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches
-      .keys()
-      .then((keys) =>
-        Promise.all(
-          keys
-            .filter((k) => k !== APP_CACHE && k !== AI_CACHE)
-            .map((k) => caches.delete(k))
-        )
-      )
-      .then(() => self.clients.claim())
-  );
+  event.waitUntil((async () => {
+    const keep = new Set([APP_CACHE, VERIFIED_CACHE, MODEL_CACHE]);
+    const names = await caches.keys();
+    await Promise.all(names.filter((name) =>
+      (name.startsWith('sm-studio-') || name.startsWith('sm-mediapipe-')) && !keep.has(name)
+    ).map((name) => caches.delete(name)));
+    await self.clients.claim();
+  })());
 });
 
-function isMediaPipeAsset(url) {
-  const h = url.hostname;
-  const p = url.pathname;
-  return (
-    h.includes('cdn.jsdelivr.net') ||
-    h.includes('storage.googleapis.com') ||
-    h.includes('unpkg.com') ||
-    p.endsWith('.tflite') ||
-    p.endsWith('.task') ||
-    p.endsWith('.wasm')
-  );
+async function cachedAsset(request, url, model) {
+  const verified = await caches.open(VERIFIED_CACHE);
+  const clean = new URL(url);
+  clean.search = '';
+  clean.hash = '';
+  if (request.mode === 'navigate') clean.pathname = new URL('index.html', SCOPE_URL).pathname;
+  const cached = await verified.match(clean.href);
+  if (model && cached) return cached;
+  const cache = await caches.open(model ? MODEL_CACHE : APP_CACHE);
+  if (model) {
+    const modelHit = await cache.match(clean.href);
+    if (modelHit) return modelHit;
+  }
+  try {
+    const result = await fetch(request);
+    if (result.ok) await cache.put(clean.href, result.clone());
+    return result;
+  } catch (_) {
+    const hit = cached || await cache.match(clean.href);
+    return hit || new Response('Recurso indisponível offline. Prepare o aplicativo nas configurações.', {
+      status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    });
+  }
 }
 
 self.addEventListener('fetch', (event) => {
-  const req = event.request;
-  if (!req || req.method !== 'GET') return;
-
-  let url;
-  try {
-    url = new URL(req.url);
-  } catch (_) {
-    return;
-  }
-
-  if (url.pathname.includes('/api/')) return;
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
-
-  // MediaPipe ESM, WASM and .tflite models: Cache-First so AI works offline after 1st load
-  if (isMediaPipeAsset(url)) {
-    event.respondWith(
-      caches.open(AI_CACHE).then((cache) =>
-        cache.match(req).then((cached) => {
-          if (cached) return cached;
-          return fetch(req).then((res) => {
-            if (res && (res.ok || res.type === 'opaque')) {
-              cache.put(req, res.clone()).catch(() => {});
-            }
-            return res;
-          });
-        })
-      )
-    );
-    return;
-  }
-
-  // Same-origin app shell & scripts: Network-First with Offline Cache fallback
-  if (url.origin === self.location.origin) {
-    event.respondWith(
-      fetch(req)
-        .then((res) => {
-          if (res && res.ok) {
-            caches.open(APP_CACHE).then((cache) => cache.put(req, res.clone())).catch(() => {});
-          }
-          return res;
-        })
-        .catch(() => caches.match(req))
-    );
-  }
+  const request = event.request;
+  if (request.method !== 'GET') return;
+  const url = new URL(request.url);
+  if (url.origin !== SCOPE_URL.origin || !url.pathname.startsWith(SCOPE_URL.pathname)) return;
+  const relative = url.pathname.slice(SCOPE_URL.pathname.length);
+  if (/^api\//i.test(relative) || request.headers.get('X-SplitMerge-Verify') === '1') return;
+  // Keep saved photos, project archives, profiles and unknown routes out of the cache.
+  if (request.mode !== 'navigate' && !/^(js\/|css\/|assets\/|index\.html$|manifest\.webmanifest$|sw\.js$|prompt_[^/]+\.txt$)/.test(relative)) return;
+  event.respondWith(cachedAsset(request, url, relative.startsWith('assets/vendor/')));
 });
 
 self.addEventListener('message', (event) => {
-  if (event.data && event.data.type === 'CLEAR_CACHES') {
-    caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k))));
+  if (event.data?.type === 'CLEAR_CACHES') {
+    event.waitUntil(caches.keys().then((names) => Promise.all(names.filter((name) =>
+      name.startsWith('sm-studio-') || name.startsWith('sm-mediapipe-')
+    ).map((name) => caches.delete(name)))));
   }
 });

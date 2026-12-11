@@ -817,6 +817,7 @@
     const origCtx = origFullCanvas.getContext('2d', { willReadFrequently: true });
 
     if (!outCtx || !cleanCtx || !faceCtx || !origCtx || !edtToOutsideSq) {
+      Ops.releaseCanvas(outCanvas);
       return Ops.uniteByComplementaryMask(facePreciseCanvas, corpoSemBordasCanvas, mergeFaceMask);
     }
 
@@ -838,10 +839,13 @@
     const aiRgba = faceCtx.getImageData(bx, by, bw, bh).data;
     const origRgba = origCtx.getImageData(bx, by, bw, bh).data;
 
-    const subMergeMask = new Uint8Array(subLen);
-    const subOrigFace = origFaceMask1 ? new Uint8Array(subLen) : null;
-    const subDistOut = new Float32Array(subLen);
-    const subDistCore = edtInsideOrigFaceSq ? new Float32Array(subLen) : null;
+    const geometryCache = params.geometryCache || null;
+    const geometryKey = `${bx}:${by}:${bw}:${bh}:${Boolean(options.protectCoreFace)}`;
+    const cachedGeometry = geometryCache && geometryCache.key === geometryKey;
+    const subMergeMask = cachedGeometry ? geometryCache.subMergeMask : new Uint8Array(subLen);
+    const subOrigFace = cachedGeometry ? geometryCache.subOrigFace : origFaceMask1 ? new Uint8Array(subLen) : null;
+    const subDistOut = cachedGeometry ? geometryCache.subDistOut : new Float32Array(subLen);
+    const subDistCore = cachedGeometry ? geometryCache.subDistCore : options.protectCoreFace && edtInsideOrigFaceSq ? new Float32Array(subLen) : null;
 
     for (let y = 0; y < bh; y++) {
       const fullRow = (by + y) * W + bx;
@@ -849,11 +853,11 @@
       for (let x = 0; x < bw; x++) {
         const fi = fullRow + x;
         const si = subRow + x;
-        subMergeMask[si] = mergeFaceMask[fi];
-        if (subOrigFace && origFaceMask1) subOrigFace[si] = origFaceMask1[fi];
-        subDistOut[si] = Math.sqrt(edtToOutsideSq[fi]);
-        if (subDistCore && edtInsideOrigFaceSq) {
-          subDistCore[si] = Math.sqrt(edtInsideOrigFaceSq[fi]);
+        if (!cachedGeometry) {
+          subMergeMask[si] = mergeFaceMask[fi];
+          if (subOrigFace && origFaceMask1) subOrigFace[si] = origFaceMask1[fi];
+          subDistOut[si] = Math.sqrt(edtToOutsideSq[fi]);
+          if (subDistCore && edtInsideOrigFaceSq) subDistCore[si] = Math.sqrt(edtInsideOrigFaceSq[fi]);
         }
 
         // Fill any transparent padding holes inside mergeFaceMask with origRgba so black never leaks
@@ -874,6 +878,12 @@
           }
         }
       }
+    }
+
+    if (geometryCache && !cachedGeometry) {
+      Object.assign(geometryCache, { key: geometryKey, subMergeMask, subOrigFace, subDistOut, subDistCore, weightKey: null });
+      geometryCache.byteLength = subMergeMask.byteLength + (subOrigFace?.byteLength || 0) +
+        subDistOut.byteLength + (subDistCore?.byteLength || 0);
     }
 
     // Compute CIE L*a*b* buffers when needed (color harmonization, lab_skin, luma_chroma, edge_aware)
@@ -1002,29 +1012,38 @@
       }
     } else if (mode === 'multiband') {
       const rEff = Math.max(4, radiusPx);
-      const w0 = new Float32Array(subLen);
-
-      for (let i = 0; i < subLen; i++) {
-        if (subMergeMask[i] === 1) {
-          const d = subDistOut[i];
-          let w = smoothstep(rEff * 0.2, rEff * 0.85, d);
-          if (options.protectCoreFace && subOrigFace && subOrigFace[i] === 1 && subDistCore) {
-            const coreLock = smoothstep(0, 8, subDistCore[i]);
-            w = w + (1 - w) * coreLock;
+      const weightKey = `${geometryKey}:${rEff}`;
+      let wGauss = geometryCache?.weightKey === weightKey ? geometryCache.wGauss : null;
+      let dims = wGauss ? geometryCache.dims : null;
+      if (!wGauss) {
+        const w0 = new Float32Array(subLen);
+        for (let i = 0; i < subLen; i++) {
+          if (subMergeMask[i] === 1) {
+            const d = subDistOut[i];
+            let w = smoothstep(rEff * 0.2, rEff * 0.85, d);
+            if (options.protectCoreFace && subOrigFace && subOrigFace[i] === 1 && subDistCore) {
+              const coreLock = smoothstep(0, 8, subDistCore[i]);
+              w = w + (1 - w) * coreLock;
+            }
+            w0[i] = w;
           }
-          w0[i] = w;
         }
-      }
-
-      // Build Gaussian pyramid of weight mask once (4 to 5 octaves)
-      const maxLevels = rEff >= 28 ? 5 : 4;
-      const wGauss = [w0];
-      const dims = [{ w: bw, h: bh }];
-      for (let lv = 0; lv < maxLevels - 1; lv++) {
-        if (dims[lv].w <= 4 || dims[lv].h <= 4) break;
-        const down = pyrDownPlane(wGauss[lv], dims[lv].w, dims[lv].h);
-        wGauss.push(down.data);
-        dims.push({ w: down.w, h: down.h });
+        const maxLevels = rEff >= 28 ? 5 : 4;
+        wGauss = [w0];
+        dims = [{ w: bw, h: bh }];
+        for (let lv = 0; lv < maxLevels - 1; lv++) {
+          if (dims[lv].w <= 4 || dims[lv].h <= 4) break;
+          const down = pyrDownPlane(wGauss[lv], dims[lv].w, dims[lv].h);
+          wGauss.push(down.data);
+          dims.push({ w: down.w, h: down.h });
+        }
+        if (geometryCache) {
+          geometryCache.weightKey = weightKey;
+          geometryCache.wGauss = wGauss;
+          geometryCache.dims = dims;
+          geometryCache.byteLength = subMergeMask.byteLength + (subOrigFace?.byteLength || 0) +
+            subDistOut.byteLength + (subDistCore?.byteLength || 0) + wGauss.reduce((n, a) => n + a.byteLength, 0);
+        }
       }
 
       const outerTaper = Math.max(3, Math.min(10, rEff * 0.25));

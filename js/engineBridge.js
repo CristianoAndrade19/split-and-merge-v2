@@ -6,296 +6,337 @@
 
   const Ops = global.SplitMergeImageOps;
 
-  // ===========================================================================
-  // 1. Dedicated Web Worker Manager (latest-wins cancellation, transferable RGBA)
-  // ===========================================================================
+  // Full-resolution inputs stay in the Worker across parameter-only edits.
   let worker = null;
   let workerReady = false;
   let nextJobId = 1;
-  /** @type {Map<number, { resolve: Function, reject: Function, stage: number, seq: number, startedAt: number }>} */
+  let activeJobId = null;
+  const WORKER_JOB_TIMEOUT_MS = 45000;
   const pendingJobs = new Map();
-  /** @type {Record<string, number>} */
   const stageSeq = { '5': 0, '5.5': 0, '6': 0 };
-
+  const resourceIdentities = new WeakMap();
+  let nextResourceId = 1;
+  let residentResources = new Set();
+  let cacheBudgetBytes = 128 * 1024 * 1024;
+  let cacheBytes = 0;
+  const statusListeners = new Set();
+  const previewTimings = {};
+  let processing = null;
   let lastBackend = 'cpu';
   let lastJobMs = 0;
+  let lastWorkerError = '';
   let pwaStatus = 'checking';
+  let performanceMetrics = newPerformanceMetrics();
+
+  function newPerformanceMetrics() {
+    return { completed: 0, cancelled: 0, failed: 0, bytesSent: 0, bytesReceived: 0,
+      resourceUploads: 0, resourceHits: 0, last: null, stages: {} };
+  }
+
+  function emitStatus() {
+    for (const listener of statusListeners) {
+      try { listener(getEngineStatus()); } catch (_) {}
+    }
+  }
+
+  function subscribeStatus(listener) {
+    if (typeof listener !== 'function') return () => {};
+    statusListeners.add(listener);
+    listener(getEngineStatus());
+    return () => statusListeners.delete(listener);
+  }
+
+  function isStageCurrent(stage, seq) { return stageSeq[String(stage)] === seq; }
+
+  function workerFailure(stage, seq, reason) {
+    if (!isStageCurrent(stage, seq)) return null;
+    lastWorkerError = String(reason || 'Worker unavailable');
+    performanceMetrics.failed++;
+    return { failed: true, stage, seq, reason: lastWorkerError };
+  }
+
+  function settleWorkerJob(jobId, result) {
+    const job = pendingJobs.get(jobId);
+    if (!job) return;
+    pendingJobs.delete(jobId);
+    if (job.timer) clearTimeout(job.timer);
+    if (activeJobId === jobId) { activeJobId = null; processing = null; }
+    job.resolve(isStageCurrent(job.stage, job.seq) ? result : null);
+    emitStatus();
+  }
+
+  function discardWorker() {
+    const old = worker;
+    worker = null;
+    workerReady = false;
+    residentResources.clear();
+    cacheBytes = 0;
+    try { old?.terminate(); } catch (_) {}
+  }
+
+  function failWorker(reason) {
+    discardWorker();
+    for (const [id, job] of pendingJobs) settleWorkerJob(id, workerFailure(job.stage, job.seq, reason));
+    activeJobId = null;
+    processing = null;
+    emitStatus();
+  }
+
+  // Prepare only the next live job. Superseded queued edits never read/allocate pixels.
+  function dispatchNextWorkerJob() {
+    if (!worker || !workerReady || activeJobId !== null) return;
+    const entry = pendingJobs.entries().next();
+    if (entry.done) return;
+    const [jobId, job] = entry.value;
+    activeJobId = jobId;
+    job.startedAt = performance.now();
+    processing = { stage: job.stage, phase: 'prepare', progress: 0 };
+    emitStatus();
+    try {
+      const prepared = job.prepare();
+      job.W = prepared.payload.W;
+      job.H = prepared.payload.H;
+      job.prepareMs = performance.now() - job.startedAt;
+      job.bytesSent = prepared.transfers.reduce((sum, value) => sum + value.byteLength, 0);
+      performanceMetrics.bytesSent += job.bytesSent;
+      job.timer = setTimeout(() => failWorker('Worker timed out'), WORKER_JOB_TIMEOUT_MS);
+      worker.postMessage({ jobId, type: prepared.type,
+        payload: { ...prepared.payload, cacheBudgetBytes } }, prepared.transfers);
+      job.prepare = null;
+    } catch (err) {
+      settleWorkerJob(jobId, workerFailure(job.stage, job.seq, err?.message || 'Worker preparation failed'));
+      dispatchNextWorkerJob();
+    }
+  }
 
   function initWorker() {
-    if (worker || typeof Worker === 'undefined' || typeof OffscreenCanvas === 'undefined') {
-      return;
-    }
+    if (worker || typeof Worker === 'undefined' || typeof OffscreenCanvas === 'undefined') return;
     const proto = typeof location !== 'undefined' ? location.protocol : '';
-    if (proto !== 'http:' && proto !== 'https:') {
-      return;
-    }
+    if (proto !== 'http:' && proto !== 'https:') return;
     try {
-      worker = new Worker('js/computeWorker.js');
-      worker.onmessage = (e) => {
+      const created = new Worker('js/computeWorker.js');
+      worker = created;
+      created.onmessage = (e) => {
+        if (worker !== created) return;
         const msg = e.data || {};
         const job = pendingJobs.get(msg.jobId);
-        if (!job) return;
-        pendingJobs.delete(msg.jobId);
-        if (stageSeq[String(job.stage)] !== job.seq) {
-          // Superseded by newer slider/action — discard stale result cleanly
-          job.resolve(null);
+        if (!job || activeJobId !== msg.jobId) return;
+        if (msg.progress) {
+          if (isStageCurrent(job.stage, job.seq)) {
+            processing = { stage: job.stage, phase: msg.progress.phase,
+              progress: Math.max(0, Math.min(1, msg.progress.value)) };
+            emitStatus();
+          }
           return;
         }
-        if (!msg.ok) {
-          job.reject(new Error(msg.error || 'Worker failure'));
-          return;
+        if (Array.isArray(msg.cachedResourceIds)) residentResources = new Set(msg.cachedResourceIds);
+        if (msg.cache) cacheBytes = msg.cache.bytes || 0;
+        if (!isStageCurrent(job.stage, job.seq)) {
+          settleWorkerJob(msg.jobId, null);
+        } else if (!msg.ok) {
+          settleWorkerJob(msg.jobId, workerFailure(job.stage, job.seq, msg.error || 'Worker calculation failed'));
+        } else if (!msg.result || msg.result.W !== job.W || msg.result.H !== job.H ||
+            !(msg.result.outRgba instanceof ArrayBuffer) || msg.result.outRgba.byteLength !== job.W * job.H * 4 ||
+            (msg.result.maskRgba && (!(msg.result.maskRgba instanceof ArrayBuffer) || msg.result.maskRgba.byteLength !== job.W * job.H * 4))) {
+          settleWorkerJob(msg.jobId, workerFailure(job.stage, job.seq, 'Invalid Worker image result'));
+        } else {
+          lastBackend = 'worker';
+          lastWorkerError = '';
+          lastJobMs = Math.max(1, Math.round(performance.now() - job.startedAt));
+          const timing = { stage: job.stage, width: job.W, height: job.H, elapsedMs: lastJobMs,
+            prepareMs: Math.round(job.prepareMs * 10) / 10, computeMs: msg.computeMs || 0,
+            bytesSent: job.bytesSent, bytesReceived: msg.result?.outRgba?.byteLength || 0,
+            cacheHits: msg.cache?.hits || 0, cacheBytes };
+          performanceMetrics.completed++;
+          performanceMetrics.bytesReceived += timing.bytesReceived + (msg.result?.maskRgba?.byteLength || 0);
+          performanceMetrics.last = timing;
+          const history = performanceMetrics.stages[String(job.stage)] || [];
+          history.push(timing);
+          if (history.length > 60) history.shift();
+          performanceMetrics.stages[String(job.stage)] = history;
+          settleWorkerJob(msg.jobId, msg.result);
         }
-        lastBackend = 'worker';
-        lastJobMs = Math.max(1, Math.round(performance.now() - job.startedAt));
-        job.resolve(msg.result);
+        dispatchNextWorkerJob();
       };
-      worker.onerror = () => {
-        workerReady = false;
-        for (const [, j] of pendingJobs) {
-          try {
-            j.resolve(null);
-          } catch (_) {}
-        }
-        pendingJobs.clear();
-        try {
-          worker?.terminate();
-        } catch (_) {}
-        worker = null;
-      };
+      created.onerror = () => { if (worker === created) failWorker('Worker execution failed'); };
+      created.onmessageerror = () => { if (worker === created) failWorker('Worker response could not be decoded'); };
       workerReady = true;
-    } catch (_) {
+    } catch (err) {
       workerReady = false;
       worker = null;
+      lastWorkerError = err?.message || 'Worker initialization failed';
     }
   }
 
   initWorker();
 
-  /**
-   * Bumps stage sequence number so any older in-flight Worker job is ignored when it returns.
-   * @param {number} stage
-   */
   function bumpStageSeq(stage) {
     const key = String(stage);
     stageSeq[key] = (stageSeq[key] || 0) + 1;
+    for (const [id, job] of pendingJobs) {
+      if (job.stage !== stage) continue;
+      if (!job.cancelled) performanceMetrics.cancelled++;
+      job.cancelled = true;
+      if (id === activeJobId) { job.resolve(null); job.resolve = () => {}; }
+      else settleWorkerJob(id, null);
+    }
     return stageSeq[key];
   }
 
-  /**
-   * @param {HTMLCanvasElement} canvas
-   * @returns {ArrayBuffer}
-   */
-  function extractRgbaBuffer(canvas) {
-    const W = canvas.width;
-    const H = canvas.height;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return new ArrayBuffer(W * H * 4);
-    return ctx.getImageData(0, 0, W, H).data.buffer;
+  // Explicit cancellation terminates an active synchronous calculation immediately.
+  // Other queued stages keep their lightweight descriptors and are dispatched on a new Worker.
+  function cancelProcessing(stage = null) {
+    const active = pendingJobs.get(activeJobId);
+    const restart = active && (stage === null || active.stage === stage);
+    for (const value of [5, 5.5, 6]) if (stage === null || value === stage) bumpStageSeq(value);
+    if (restart) {
+      const id = activeJobId;
+      discardWorker();
+      settleWorkerJob(id, null);
+      initWorker();
+    }
+    dispatchNextWorkerJob();
+    emitStatus();
   }
 
-  /**
-   * @param {ArrayBuffer} rgbaBuf
-   * @param {number} W
-   * @param {number} H
-   * @returns {HTMLCanvasElement}
-   */
+  function clearComputeCache() {
+    for (const stage of [5, 5.5, 6]) bumpStageSeq(stage);
+    const active = activeJobId;
+    discardWorker();
+    if (active !== null) settleWorkerJob(active, null);
+    initWorker();
+    emitStatus();
+  }
+
+  function setMemoryBudget(bytes) {
+    const next = Math.max(16 * 1024 * 1024, Math.min(512 * 1024 * 1024, Number(bytes) || 128 * 1024 * 1024));
+    if (next !== cacheBudgetBytes) { cacheBudgetBytes = Math.round(next); clearComputeCache(); }
+    return cacheBudgetBytes;
+  }
+
+  function identity(value) {
+    let token = resourceIdentities.get(value);
+    if (!token) { token = { id: nextResourceId++, revision: 0 }; resourceIdentities.set(value, token); }
+    return token;
+  }
+
+  function invalidateResource(value) {
+    if (value && typeof value === 'object') identity(value).revision++;
+  }
+
+  function extractRgbaBuffer(canvas) {
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('Canvas pixels unavailable');
+    return ctx.getImageData(0, 0, canvas.width, canvas.height).data.buffer;
+  }
+
   function rgbaBufferToCanvas(rgbaBuf, W, H) {
     const c = Ops.createCanvas(W, H);
     const ctx = c.getContext('2d', { willReadFrequently: true });
-    if (ctx) {
-      ctx.putImageData(new ImageData(new Uint8ClampedArray(rgbaBuf), W, H), 0, 0);
-    }
+    if (!ctx) { Ops.releaseCanvas(c); throw new Error('Canvas output unavailable'); }
+    try { ctx.putImageData(new ImageData(new Uint8ClampedArray(rgbaBuf), W, H), 0, 0); }
+    catch (err) { Ops.releaseCanvas(c); throw err; }
     return c;
   }
 
-  /**
-   * Posts a transferable task to the Worker using latest-wins cancellation.
-   * @param {number} stage
-   * @param {string} type
-   * @param {any} payload
-   * @param {Transferable[]} transfers
-   */
-  function postWorkerJob(stage, type, payload, transfers) {
-    if (!worker || !workerReady) return Promise.resolve(null);
-    const seq = bumpStageSeq(stage);
-    const jobId = nextJobId++;
-    const startedAt = performance.now();
+  function prepareResources(spec, W, H) {
+    const resources = {}, transfers = [], prepared = new Set();
+    for (const [name, descriptor] of Object.entries(spec)) {
+      if (!descriptor || !descriptor.value) { resources[name] = null; continue; }
+      const { value, kind } = descriptor, token = identity(value);
+      if ((kind === 'rgba' && (value.width !== W || value.height !== H)) ||
+          (kind === 'u8' && value.length !== W * H)) throw new Error('Input dimensions do not match');
+      const revision = descriptor.revision ?? token.revision;
+      const id = `${kind}:${token.id}:${revision}:${W}x${H}`;
+      const entry = { id, kind, W, H };
+      if (!residentResources.has(id) && !prepared.has(id)) {
+        entry.data = kind === 'rgba' ? extractRgbaBuffer(value) : new Uint8Array(value).buffer;
+        transfers.push(entry.data);
+        prepared.add(id);
+        performanceMetrics.resourceUploads++;
+      } else performanceMetrics.resourceHits++;
+      resources[name] = entry;
+    }
+    return { resources, transfers };
+  }
 
-    return new Promise((resolve) => {
-      pendingJobs.set(jobId, {
-        resolve,
-        reject: () => resolve(null),
-        stage,
-        seq,
-        startedAt,
+  async function runWorkerStage(stage, type, W, H, resourceSpec, payload, decode) {
+    const seq = bumpStageSeq(stage), start = performance.now();
+    if (!workerReady) return workerFailure(stage, seq, 'Worker unavailable');
+    try {
+      const res = await new Promise((resolve) => {
+        const jobId = nextJobId++;
+        const prepare = () => {
+          const prepared = prepareResources(resourceSpec, W, H);
+          return { type, transfers: prepared.transfers, payload: { ...payload, W, H, resources: prepared.resources } };
+        };
+        pendingJobs.set(jobId, { resolve, stage, seq, prepare, timer: null, startedAt: 0 });
+        dispatchNextWorkerJob();
       });
-      try {
-        worker.postMessage({ jobId, type, payload }, transfers);
-      } catch (_) {
-        pendingJobs.delete(jobId);
-        resolve(null);
+      if (!res || res.failed || !isStageCurrent(stage, seq)) return res && res.failed ? res : null;
+      if (res.W !== W || res.H !== H || !(res.outRgba instanceof ArrayBuffer) || res.outRgba.byteLength !== W * H * 4 ||
+          (res.maskRgba && (!(res.maskRgba instanceof ArrayBuffer) || res.maskRgba.byteLength !== W * H * 4))) {
+        throw new Error('Invalid Worker image result');
       }
+      return { ...decode(res), elapsedMs: Math.max(1, Math.round(performance.now() - start)), backend: 'worker' };
+    } catch (err) { return workerFailure(stage, seq, err?.message || 'Worker image processing failed'); }
+  }
+
+  function runStep5MergeAsync(p) {
+    const W = p.origFullCanvas.width, H = p.origFullCanvas.height;
+    return runWorkerStage(5, 'step5_merge', W, H, {
+      face: { kind: 'rgba', value: p.facePreciseCanvas }, body: { kind: 'rgba', value: p.corpoSemBordasCanvas },
+      original: { kind: 'rgba', value: p.origFullCanvas }, mergeMask: { kind: 'u8', value: p.mergeFaceMask },
+      originalMask: { kind: 'u8', value: p.origFaceMask1 },
+    }, { mergeBox: p.mergeBox ? { ...p.mergeBox } : null, options: { ...p.options } },
+    (r) => ({ canvas: rgbaBufferToCanvas(r.outRgba, r.W, r.H) }));
+  }
+
+  function runStep55DetailsAsync(p) {
+    const W = p.inputFinalCanvas.width, H = p.inputFinalCanvas.height;
+    return runWorkerStage(5.5, 'step55_details', W, H, {
+      final: { kind: 'rgba', value: p.inputFinalCanvas }, original: { kind: 'rgba', value: p.origImg1Canvas },
+      mergeMask: { kind: 'u8', value: p.mergeFaceMask },
+      // Legacy callers without a revision remain correct when painting in place.
+      restoreMask: { kind: 'u8', value: p.restoreOrigMask, revision: p.restoreMaskVersion ?? `job${nextJobId}` },
+    }, { mergeBox: p.mergeBox ? { ...p.mergeBox } : null, options: { ...p.options }, metrics: p.metrics || null },
+    (r) => ({ canvas: rgbaBufferToCanvas(r.outRgba, r.W, r.H), metrics: r.metrics }));
+  }
+
+  function runStep6SkinAsync(p) {
+    const W = p.inputFinalCanvas.width, H = p.inputFinalCanvas.height;
+    return runWorkerStage(6, 'step6_skin', W, H, {
+      final: { kind: 'rgba', value: p.inputFinalCanvas }, original: { kind: 'rgba', value: p.origImg1Canvas },
+      mergeMask: { kind: 'u8', value: p.mergeFaceMask }, originalMask: { kind: 'u8', value: p.origFaceMask1 },
+    }, { options: { ...p.options }, faceSamples: (p.faceSamples || []).map(point => ({ ...point })),
+      bodySamples: (p.bodySamples || []).map(point => ({ ...point })), generateMaskPreview: Boolean(p.generateMaskPreview) },
+    (r) => {
+      const canvas = rgbaBufferToCanvas(r.outRgba, r.W, r.H);
+      try { return { canvas, maskPreviewCanvas: r.maskRgba ? rgbaBufferToCanvas(r.maskRgba, r.W, r.H) : null, diagnostics: r.diagnostics }; }
+      catch (err) { Ops.releaseCanvas(canvas); throw err; }
     });
   }
 
-  /**
-   * Async Step 5 merge offloaded to Web Worker.
-   * Note: copies masks via .slice() so main-thread Uint8Array buffers are NEVER detached!
-   */
-  async function runStep5MergeAsync(params) {
-    if (!workerReady) return null;
-    const {
-      facePreciseCanvas,
-      corpoSemBordasCanvas,
-      origFullCanvas,
-      mergeFaceMask,
-      origFaceMask1,
-      mergeBox,
-      options,
-    } = params;
+  function getPerformanceMetrics() {
+    return JSON.parse(JSON.stringify({ ...performanceMetrics, cacheBudgetBytes, cacheBytes, previewTimings }));
+  }
+  function resetPerformanceMetrics() { performanceMetrics = newPerformanceMetrics(); }
 
-    const W = origFullCanvas.width;
-    const H = origFullCanvas.height;
-    const faceRgba = extractRgbaBuffer(facePreciseCanvas);
-    const bodyRgba = extractRgbaBuffer(corpoSemBordasCanvas);
-    const origRgba = extractRgbaBuffer(origFullCanvas);
-    const mergeCopy = new Uint8Array(mergeFaceMask);
-    const origMaskCopy = origFaceMask1 ? new Uint8Array(origFaceMask1) : null;
-
-    const transfers = [faceRgba, bodyRgba, origRgba, mergeCopy.buffer];
-    if (origMaskCopy) transfers.push(origMaskCopy.buffer);
-
-    const t0 = performance.now();
-    const res = await postWorkerJob(
-      5,
-      'step5_merge',
-      {
-        W,
-        H,
-        faceRgba,
-        bodyRgba,
-        origRgba,
-        mergeFaceMask: mergeCopy,
-        origFaceMask1: origMaskCopy,
-        mergeBox: mergeBox ? { ...mergeBox } : null,
-        options: { ...options },
-      },
-      transfers
-    );
-    if (!res) return null;
-
-    return {
-      canvas: rgbaBufferToCanvas(res.outRgba, res.W, res.H),
-      elapsedMs: Math.max(1, Math.round(performance.now() - t0)),
-      backend: 'worker',
-    };
+  function recordPreviewTiming(stage, ms) {
+    if (!Number.isFinite(ms) || ms <= 0) return;
+    const key = String(stage), previous = previewTimings[key] || { samples: 0, emaMs: ms, scale: 1 };
+    previous.emaMs = previous.samples ? previous.emaMs * .8 + ms * .2 : ms;
+    previous.samples++;
+    if (previous.samples % 6 === 0) {
+      if (previous.emaMs > 20) previous.scale = Math.max(.3, previous.scale * Math.max(.65, Math.sqrt(14 / previous.emaMs)));
+      else if (previous.emaMs < 8) previous.scale = Math.min(1, previous.scale * 1.1);
+    }
+    previewTimings[key] = previous;
   }
 
-  /**
-   * Async Step 5.5 detail polishing offloaded to Web Worker.
-   */
-  async function runStep55DetailsAsync(params) {
-    if (!workerReady) return null;
-    const {
-      inputFinalCanvas,
-      origImg1Canvas,
-      mergeFaceMask,
-      restoreOrigMask,
-      mergeBox,
-      options,
-      metrics,
-    } = params;
-
-    const W = inputFinalCanvas.width;
-    const H = inputFinalCanvas.height;
-    const finalRgba = extractRgbaBuffer(inputFinalCanvas);
-    const origRgba = extractRgbaBuffer(origImg1Canvas);
-    const mergeCopy = new Uint8Array(mergeFaceMask);
-    const restoreCopy = restoreOrigMask ? new Uint8Array(restoreOrigMask) : null;
-
-    const transfers = [finalRgba, origRgba, mergeCopy.buffer];
-    if (restoreCopy) transfers.push(restoreCopy.buffer);
-
-    const t0 = performance.now();
-    const res = await postWorkerJob(
-      5.5,
-      'step55_details',
-      {
-        W,
-        H,
-        finalRgba,
-        origRgba,
-        mergeFaceMask: mergeCopy,
-        restoreOrigMask: restoreCopy,
-        mergeBox: mergeBox ? { ...mergeBox } : null,
-        options: { ...options },
-        metrics: metrics || null,
-      },
-      transfers
-    );
-    if (!res) return null;
-
-    return {
-      canvas: rgbaBufferToCanvas(res.outRgba, res.W, res.H),
-      metrics: res.metrics,
-      elapsedMs: Math.max(1, Math.round(performance.now() - t0)),
-      backend: 'worker',
-    };
-  }
-
-  /**
-   * Async Step 6 skin tone equalization offloaded to Web Worker.
-   */
-  async function runStep6SkinAsync(params) {
-    if (!workerReady) return null;
-    const {
-      inputFinalCanvas,
-      origImg1Canvas,
-      mergeFaceMask,
-      origFaceMask1,
-      faceSamples,
-      bodySamples,
-      options,
-      generateMaskPreview,
-    } = params;
-
-    const W = inputFinalCanvas.width;
-    const H = inputFinalCanvas.height;
-    const finalRgba = extractRgbaBuffer(inputFinalCanvas);
-    const origRgba = extractRgbaBuffer(origImg1Canvas);
-    const mergeCopy = new Uint8Array(mergeFaceMask);
-    const origMaskCopy = origFaceMask1 ? new Uint8Array(origFaceMask1) : null;
-
-    const transfers = [finalRgba, origRgba, mergeCopy.buffer];
-    if (origMaskCopy) transfers.push(origMaskCopy.buffer);
-
-    const t0 = performance.now();
-    const res = await postWorkerJob(
-      6,
-      'step6_skin',
-      {
-        W,
-        H,
-        finalRgba,
-        origRgba,
-        mergeFaceMask: mergeCopy,
-        origFaceMask1: origMaskCopy,
-        faceSamples: (faceSamples || []).map((p) => ({ x: p.x, y: p.y })),
-        bodySamples: (bodySamples || []).map((p) => ({ x: p.x, y: p.y })),
-        options: { ...options },
-        generateMaskPreview: Boolean(generateMaskPreview),
-      },
-      transfers
-    );
-    if (!res) return null;
-
-    return {
-      canvas: rgbaBufferToCanvas(res.outRgba, res.W, res.H),
-      maskPreviewCanvas: res.maskRgba ? rgbaBufferToCanvas(res.maskRgba, res.W, res.H) : null,
-      diagnostics: res.diagnostics,
-      elapsedMs: Math.max(1, Math.round(performance.now() - t0)),
-      backend: 'worker',
-    };
+  function getProxyMaxEdge(stage, defaultEdge) {
+    const scale = previewTimings[String(stage)]?.scale || 1;
+    return scale === 1 ? defaultEdge : Math.max(128, Math.min(defaultEdge, Math.round(defaultEdge * scale / 16) * 16));
   }
 
   // ===========================================================================
@@ -334,6 +375,7 @@
 
       const fsSrc = `#version 300 es
         precision highp float;
+        precision highp int;
         in vec2 v_uv;
         out vec4 fragColor;
 
@@ -351,9 +393,11 @@
         uniform float u_hasRestore;
 
         float hashNoise(vec2 xy, float seed) {
-          vec3 p = fract(vec3(xy.x, xy.y, seed) * vec3(0.1031, 0.1030, 0.0973));
-          p += dot(p, p.yxz + 33.33);
-          return (fract((p.x + p.y) * p.z) * 2.0) - 1.0;
+          // Same unsigned overflow/hash as Math.imul in the CPU final renderer.
+          uint n = uint(xy.x) * 374761393u + uint(xy.y) * 668265263u + uint(seed) * 1442695041u;
+          n = (n ^ (n >> 13u)) * 1274126177u;
+          n = n ^ (n >> 16u);
+          return float(n) / 2147483647.5 - 1.0;
         }
 
         float luma(vec3 c) {
@@ -368,23 +412,26 @@
           vec3 rgb = src.rgb * 255.0;
 
           if (w > 0.002 && src.a > 0.002) {
-            // 1. Sharpness / Focus (5-tap cross blur high-pass in RGB/Luma)
+            // Match the CPU's separable [1,4,6,4,1] Gaussian kernel and gains.
             if (abs(u_sharpness) > 0.5) {
-              vec3 cL = texture(u_finalTex, v_uv - vec2(u_texel.x, 0.0)).rgb * 255.0;
-              vec3 cR = texture(u_finalTex, v_uv + vec2(u_texel.x, 0.0)).rgb * 255.0;
-              vec3 cU = texture(u_finalTex, v_uv - vec2(0.0, u_texel.y)).rgb * 255.0;
-              vec3 cD = texture(u_finalTex, v_uv + vec2(0.0, u_texel.y)).rgb * 255.0;
-              vec3 blur = (rgb * 2.0 + cL + cR + cU + cD) / 6.0;
-              float highFreq = luma(rgb - blur);
+              float weights[5] = float[5](1.0, 4.0, 6.0, 4.0, 1.0);
+              float blurredLuma = 0.0;
+              for (int y = -2; y <= 2; y++) {
+                for (int x = -2; x <= 2; x++) {
+                  vec3 pixel = texture(u_finalTex, v_uv + vec2(float(x), float(y)) * u_texel).rgb * 255.0;
+                  blurredLuma += luma(pixel) * weights[x + 2] * weights[y + 2] / 256.0;
+                }
+              }
+              float highFreq = luma(rgb) - blurredLuma;
               float deltaL = u_sharpness < 0.0
-                ? -highFreq * min(1.0, (-u_sharpness / 100.0) * 1.1)
-                : clamp(highFreq * (u_sharpness / 100.0) * 1.45, -28.0, 28.0);
+                ? -highFreq * min(1.0, (-u_sharpness / 100.0) * 1.05)
+                : clamp(highFreq * (u_sharpness / 100.0) * 1.35, -28.0, 28.0);
               rgb += vec3(deltaL * w);
             }
 
             // 2. 2D Directional Relighting
             if (abs(u_relightDelta.x) > 0.05 || abs(u_relightDelta.y) > 0.05) {
-              vec2 px = v_uv * u_size;
+              vec2 px = floor(v_uv * u_size);
               vec2 n = (px - u_faceCenterPx) / max(24.0, u_faceSpan);
               float dLight = (u_relightDelta.x * n.x + u_relightDelta.y * n.y) * w;
               rgb += vec3(dLight);
@@ -485,6 +532,9 @@
         cachedFinalRef: null,
         cachedOrigRef: null,
         cachedMaskKey: '',
+        cachedMergeMaskRef: null,
+        cachedEdtRef: null,
+        cachedRestoreMaskRef: null,
         u: {
           finalTex: gl.getUniformLocation(prog, 'u_finalTex'),
           origTex: gl.getUniformLocation(prog, 'u_origTex'),
@@ -552,22 +602,27 @@
     gl.viewport(0, 0, W, H);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
 
-    if (st.cachedFinalRef !== inputFinalCanvas) {
+    const finalKey = `${W}x${H}:${identity(inputFinalCanvas).revision}`;
+    const origKey = `${W}x${H}:${identity(origImg1Canvas).revision}`;
+    if (st.cachedFinalRef !== inputFinalCanvas || st.cachedFinalKey !== finalKey) {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, st.texFinal);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, inputFinalCanvas);
       st.cachedFinalRef = inputFinalCanvas;
+      st.cachedFinalKey = finalKey;
     }
-    if (st.cachedOrigRef !== origImg1Canvas) {
+    if (st.cachedOrigRef !== origImg1Canvas || st.cachedOrigKey !== origKey) {
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, st.texOrig);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, origImg1Canvas);
       st.cachedOrigRef = origImg1Canvas;
+      st.cachedOrigKey = origKey;
     }
 
     const featherPx = Math.max(4, Math.min(60, Number((options && options.featherPx) ?? 16)));
-    const maskKey = `${W}x${H}:${Math.round(featherPx)}:${restoreMaskVersion}`;
-    if (st.cachedMaskKey !== maskKey) {
+    const maskKey = `${W}x${H}:${featherPx}:${restoreMaskVersion}`;
+    if (st.cachedMaskKey !== maskKey || st.cachedMergeMaskRef !== mergeFaceMask ||
+        st.cachedEdtRef !== edtToOutsideSq || st.cachedRestoreMaskRef !== restoreOrigMask) {
       const rg = new Uint8Array(W * H * 2);
       for (let i = 0, n = W * H; i < n; i++) {
         let w = 0;
@@ -588,6 +643,9 @@
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, W, H, 0, gl.RG, gl.UNSIGNED_BYTE, rg);
       st.cachedMaskKey = maskKey;
+      st.cachedMergeMaskRef = mergeFaceMask;
+      st.cachedEdtRef = edtToOutsideSq;
+      st.cachedRestoreMaskRef = restoreOrigMask;
     }
 
     const enabled = options && options.enabled !== false;
@@ -668,6 +726,17 @@
     glState.cachedFinalRef = null;
     glState.cachedOrigRef = null;
     glState.cachedMaskKey = '';
+    glState.cachedMergeMaskRef = null;
+    glState.cachedEdtRef = null;
+    glState.cachedRestoreMaskRef = null;
+    // Release large texture/backing stores while retaining the small reusable GL context/program.
+    const gl = glState.gl;
+    for (const [unit, texture] of [[gl.TEXTURE0, glState.texFinal], [gl.TEXTURE1, glState.texOrig], [gl.TEXTURE2, glState.texMask]]) {
+      gl.activeTexture(unit);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+    }
+    glState.canvas.width = glState.canvas.height = 1;
   }
 
   function setPwaStatus(status) {
@@ -682,11 +751,17 @@
       pwaStatus,
       lastBackend,
       lastJobMs,
+      lastWorkerError,
+      pendingJobs: pendingJobs.size,
+      processing, cacheBytes, cacheBudgetBytes,
     };
   }
 
   global.SplitMergeEngine = {
     bumpStageSeq,
+    isStageCurrent,
+    cancelProcessing, clearComputeCache, setMemoryBudget, invalidateResource,
+    subscribeStatus, getPerformanceMetrics, resetPerformanceMetrics, recordPreviewTiming, getProxyMaxEdge,
     runStep5MergeAsync,
     runStep55DetailsAsync,
     runStep6SkinAsync,

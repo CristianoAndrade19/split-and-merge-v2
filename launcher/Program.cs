@@ -6,18 +6,20 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+using System.Web.Script.Serialization;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Split & Merge Studio")]
 [assembly: AssemblyDescription("Estudio local para corte, fusao Corpo + Face com IA e igualacao perceptual de tom de pele.")]
 [assembly: AssemblyCompany("Split & Merge Studio")]
 [assembly: AssemblyProduct("Split & Merge Studio")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("4.1.0.0")]
+[assembly: AssemblyFileVersion("4.1.0.0")]
 
 namespace SplitAndMergeLauncher
 {
@@ -30,6 +32,7 @@ namespace SplitAndMergeLauncher
         private static volatile bool _running = true;
         private static int _port = 0;
         private static string _baseUrl = "";
+        private static string _diagnosticsPath = "";
 
         private static readonly object _stateLock = new object();
         private static bool _clientEverConnected = false;
@@ -48,6 +51,9 @@ namespace SplitAndMergeLauncher
         private sealed class ResourceEntry
         {
             public byte[] Data;
+            public string ResourceName;
+            public long Length;
+            public bool Immutable;
             public string ContentType;
         }
 
@@ -82,12 +88,13 @@ namespace SplitAndMergeLauncher
                 }
             }
 
-            string appDataRoot = Path.Combine(
+            string appDataRoot = headlessServer ? AppDomain.CurrentDomain.BaseDirectory : Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "SplitAndMergeStudio"
             );
             try { Directory.CreateDirectory(appDataRoot); } catch { }
             string portFile = Path.Combine(appDataRoot, "running_port.txt");
+            _diagnosticsPath = Path.Combine(headlessServer ? AppDomain.CurrentDomain.BaseDirectory : appDataRoot, "startup.log");
 
             // Single-instance reuse when launched normally without explicit --port or --headless-server
             bool createdNewMutex = true;
@@ -120,6 +127,7 @@ namespace SplitAndMergeLauncher
             }
             catch (Exception ex)
             {
+                LogStartupFailure("startup", ex);
                 if (!headlessServer)
                 {
                     MessageBox.Show(
@@ -134,7 +142,9 @@ namespace SplitAndMergeLauncher
 
             try
             {
-                _listener = new TcpListener(IPAddress.Loopback, requestedPort);
+                // Keep the origin stable: IndexedDB and the browser cache are scoped to its port.
+                int bindPort = requestedPort > 0 ? requestedPort : (headlessServer ? 0 : 8766);
+                _listener = new TcpListener(IPAddress.Loopback, bindPort);
                 _listener.Start();
                 _port = ((IPEndPoint)_listener.LocalEndpoint).Port;
                 _baseUrl = "http://127.0.0.1:" + _port + "/";
@@ -146,10 +156,11 @@ namespace SplitAndMergeLauncher
             }
             catch (Exception ex)
             {
+                LogStartupFailure("startup", ex);
                 if (!headlessServer)
                 {
                     MessageBox.Show(
-                        "Nao foi possivel iniciar o servidor local em 127.0.0.1:\n" + ex.Message,
+                        "Nao foi possivel iniciar o servidor local em 127.0.0.1. A porta padrao 8766 deve estar livre para preservar o historico:\n" + ex.Message,
                         "Split & Merge Studio",
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Error
@@ -237,7 +248,13 @@ namespace SplitAndMergeLauncher
                 req.Method = "GET";
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 {
-                    return resp.StatusCode == HttpStatusCode.OK;
+                    if (resp.StatusCode != HttpStatusCode.OK) return false;
+                    using (StreamReader reader = new StreamReader(resp.GetResponseStream()))
+                    {
+                        Dictionary<string, object> info = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(reader.ReadToEnd());
+                        return info.ContainsKey("desktop") && info["desktop"] is bool && (bool)info["desktop"] &&
+                            info.ContainsKey("version") && Convert.ToString(info["version"]) == "4.1.0";
+                    }
                 }
             }
             catch
@@ -249,70 +266,55 @@ namespace SplitAndMergeLauncher
         private static void LoadEmbeddedAssets()
         {
             Assembly asm = Assembly.GetExecutingAssembly();
-
-            // Build injected lifecycle script inside index.html so closing the window exits cleanly
-            byte[] rawIndex = ReadResourceBytes(asm, "app.index.html");
-            string html = Encoding.UTF8.GetString(rawIndex);
-
-            const string headHook = "<link rel=\"icon\" type=\"image/x-icon\" href=\"/favicon.ico\" />\r\n</head>";
-            int headIdx = html.IndexOf("</head>", StringComparison.OrdinalIgnoreCase);
-            if (headIdx >= 0)
+            string manifest = Encoding.UTF8.GetString(ReadResourceBytes(asm, "app.assets.manifest"));
+            foreach (string line in manifest.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
             {
-                html = html.Substring(0, headIdx) + headHook + html.Substring(headIdx + 7);
+                string[] fields = line.Split('\t');
+                long expectedLength;
+                if (fields.Length != 4 || !long.TryParse(fields[2], out expectedLength))
+                    throw new InvalidDataException("Manifesto de ativos invalido.");
+                RegisterAsset(asm, fields[0], fields[1], GetContentType(fields[0]), expectedLength, fields[3]);
             }
-
-            const string lifecycleScript = @"
-  <script>
-  (function () {
-    var sid = Math.random().toString(36).slice(2);
-    function sendPing(path) {
-      try {
-        fetch(path + '?s=' + sid, { method: 'POST', keepalive: true, cache: 'no-store' }).catch(function () {});
-      } catch (e) {}
-    }
-    sendPing('/api/open');
-    setInterval(function () { sendPing('/api/heartbeat'); }, 2500);
-    window.addEventListener('pagehide', function () {
-      try {
-        if (navigator.sendBeacon) {
-          navigator.sendBeacon('/api/closed?s=' + sid, '1');
-        } else {
-          sendPing('/api/closed');
-        }
-      } catch (e) {}
-    });
-  })();
-  </script>
-</body>";
-
-            int bodyIdx = html.LastIndexOf("</body>", StringComparison.OrdinalIgnoreCase);
-            if (bodyIdx >= 0)
-            {
-                html = html.Substring(0, bodyIdx) + lifecycleScript + html.Substring(bodyIdx + 7);
-            }
-
-            byte[] finalIndexBytes = Encoding.UTF8.GetBytes(html);
-            _routes["/"] = new ResourceEntry { Data = finalIndexBytes, ContentType = "text/html; charset=utf-8" };
-            _routes["/index.html"] = new ResourceEntry { Data = finalIndexBytes, ContentType = "text/html; charset=utf-8" };
-
-            RegisterAsset(asm, "/css/styles.css", "app.css.styles.css", "text/css; charset=utf-8");
-            RegisterAsset(asm, "/js/prompts.js", "app.js.prompts.js", "application/javascript; charset=utf-8");
-            RegisterAsset(asm, "/prompt_original_hair.txt", "app.prompt_original_hair.txt", "text/plain; charset=utf-8");
-            RegisterAsset(asm, "/prompt_reference_hair.txt", "app.prompt_reference_hair.txt", "text/plain; charset=utf-8");
-            RegisterAsset(asm, "/js/types.js", "app.js.types.js", "application/javascript; charset=utf-8");
-            RegisterAsset(asm, "/js/geometry.js", "app.js.geometry.js", "application/javascript; charset=utf-8");
-            RegisterAsset(asm, "/js/imageOps.js", "app.js.imageOps.js", "application/javascript; charset=utf-8");
-            RegisterAsset(asm, "/js/seamMerge.js", "app.js.seamMerge.js", "application/javascript; charset=utf-8");
-            RegisterAsset(asm, "/js/skinMatch.js", "app.js.skinMatch.js", "application/javascript; charset=utf-8");
-            RegisterAsset(asm, "/js/viewport.js", "app.js.viewport.js", "application/javascript; charset=utf-8");
-            RegisterAsset(asm, "/js/app.js", "app.js.app.js", "application/javascript; charset=utf-8");
-            RegisterAsset(asm, "/favicon.ico", "app.favicon.ico", "image/x-icon");
+            if (!_routes.ContainsKey("/index.html")) throw new FileNotFoundException("index.html ausente do pacote.");
+            _routes["/"] = _routes["/index.html"];
         }
 
-        private static void RegisterAsset(Assembly asm, string route, string resName, string mime)
+        private static string GetContentType(string path)
         {
-            byte[] bytes = ReadResourceBytes(asm, resName);
-            _routes[route] = new ResourceEntry { Data = bytes, ContentType = mime };
+            switch (Path.GetExtension(path).ToLowerInvariant())
+            {
+                case ".html": return "text/html; charset=utf-8";
+                case ".js": case ".mjs": return "application/javascript; charset=utf-8";
+                case ".css": return "text/css; charset=utf-8";
+                case ".json": return "application/json; charset=utf-8";
+                case ".webmanifest": return "application/manifest+json; charset=utf-8";
+                case ".svg": return "image/svg+xml";
+                case ".png": return "image/png";
+                case ".jpg": case ".jpeg": return "image/jpeg";
+                case ".webp": return "image/webp";
+                case ".ico": return "image/x-icon";
+                case ".wasm": return "application/wasm";
+                case ".txt": return "text/plain; charset=utf-8";
+                default: return "application/octet-stream";
+            }
+        }
+
+        private static void RegisterAsset(Assembly asm, string route, string resName, string mime, long length, string expectedHash)
+        {
+            using (Stream source = asm.GetManifestResourceStream(resName))
+            {
+                if (source == null || source.Length != length) throw new InvalidDataException("Recurso ausente ou incompleto: " + route);
+                using (SHA256 sha = SHA256.Create())
+                {
+                    string actual = BitConverter.ToString(sha.ComputeHash(source)).Replace("-", "").ToLowerInvariant();
+                    if (!string.Equals(actual, expectedHash, StringComparison.Ordinal))
+                        throw new InvalidDataException("Integridade invalida: " + route);
+                }
+            }
+            // Large model/WASM resources are streamed from the executable on demand.
+            byte[] bytes = length <= 262144 ? ReadResourceBytes(asm, resName) : null;
+            _routes[route] = new ResourceEntry { Data = bytes, ResourceName = resName, Length = length,
+                Immutable = route.StartsWith("/assets/vendor/", StringComparison.Ordinal), ContentType = mime };
         }
 
         private static byte[] ReadResourceBytes(Assembly asm, string resName)
@@ -359,8 +361,9 @@ namespace SplitAndMergeLauncher
             {
                 client.ReceiveTimeout = 5000;
                 client.SendTimeout = 5000;
-                using (NetworkStream stream = client.GetStream())
+                // Client owns the stream; keep it available for a structured error response.
                 {
+                    NetworkStream stream = client.GetStream();
                     // Read HTTP request header
                     byte[] buf = new byte[8192];
                     int totalRead = 0;
@@ -383,17 +386,72 @@ namespace SplitAndMergeLauncher
                     string reqLine = lineEnd >= 0 ? headerText.Substring(0, lineEnd) : headerText;
                     string[] parts = reqLine.Split(' ');
                     if (parts.Length < 2) return;
+                    int headerEnd = headerText.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                    if (headerEnd < 0) { WriteError(stream, "431 Request Header Fields Too Large", "Cabecalho invalido."); return; }
+                    Dictionary<string, string> headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (string line in headerText.Substring(lineEnd + 2, headerEnd - lineEnd - 2).Split(new[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        int colon = line.IndexOf(':');
+                        if (colon > 0) headers[line.Substring(0, colon).Trim()] = line.Substring(colon + 1).Trim();
+                    }
+                    string host;
+                    Uri authority;
+                    if (!headers.TryGetValue("Host", out host) || !Uri.TryCreate("http://" + host, UriKind.Absolute, out authority) ||
+                        authority.Port != _port || authority.UserInfo.Length != 0 || authority.AbsolutePath != "/" ||
+                        !(authority.Host == "127.0.0.1" || authority.Host == "localhost"))
+                    { WriteError(stream, "403 Forbidden", "Host nao autorizado."); return; }
 
                     string rawTarget = parts[1];
+                    if (!rawTarget.StartsWith("/", StringComparison.Ordinal)) { WriteError(stream, "400 Bad Request", "Destino invalido."); return; }
                     int qIdx = rawTarget.IndexOf('?');
                     string path = qIdx >= 0 ? rawTarget.Substring(0, qIdx) : rawTarget;
                     path = Uri.UnescapeDataString(path);
                     if (string.IsNullOrEmpty(path)) path = "/";
+                    bool isApi = path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase);
+                    if (isApi)
+                    {
+                        string origin, site;
+                        if ((headers.TryGetValue("Origin", out origin) && !string.Equals(origin, authority.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase)) ||
+                            (headers.TryGetValue("Sec-Fetch-Site", out site) && site == "cross-site"))
+                        { WriteError(stream, "403 Forbidden", "Origem nao autorizada."); return; }
+                        if (!string.Equals(path, "/api/ping", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string marker;
+                            if (!headers.TryGetValue("X-SplitMerge-Request", out marker) || marker != "1")
+                            { WriteError(stream, "403 Forbidden", "Requisicao local obrigatoria."); return; }
+                            string expected = (string.Equals(path, "/api/data-folders", StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(path, "/api/pairing-status", StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(path, "/api/diagnostics", StringComparison.OrdinalIgnoreCase)) ? "GET" : "POST";
+                            if (!string.Equals(parts[0], expected, StringComparison.Ordinal))
+                            { WriteError(stream, "405 Method Not Allowed", "Metodo nao permitido."); return; }
+                        }
+                    }
+                    else if (parts[0] != "GET" && parts[0] != "HEAD")
+                    { WriteError(stream, "405 Method Not Allowed", "Metodo nao permitido."); return; }
 
                     // Lifecycle & control API endpoints
                     if (string.Equals(path, "/api/ping", StringComparison.OrdinalIgnoreCase))
                     {
+                        WriteResponse(stream, "200 OK", "application/json; charset=utf-8", Encoding.UTF8.GetBytes("{\"ok\":true,\"desktop\":true,\"version\":\"4.1.0\"}"));
+                        return;
+                    }
+                    if (string.Equals(path, "/api/pairing-status", StringComparison.OrdinalIgnoreCase))
+                    {
+                        WriteResponse(stream, "200 OK", "application/json; charset=utf-8", Encoding.UTF8.GetBytes("{\"requiresPairing\":false,\"paired\":true}"));
+                        return;
+                    }
+                    if (string.Equals(path, "/api/unpair", StringComparison.OrdinalIgnoreCase))
+                    {
                         WriteResponse(stream, "200 OK", "application/json; charset=utf-8", Encoding.UTF8.GetBytes("{\"ok\":true}"));
+                        return;
+                    }
+                    if (string.Equals(path, "/api/diagnostics", StringComparison.OrdinalIgnoreCase))
+                    {
+                        long cachedBytes = 0;
+                        foreach (ResourceEntry asset in _routes.Values) if (asset.Data != null) cachedBytes += asset.Data.Length;
+                        string details = new JavaScriptSerializer().Serialize(new { version = "4.1.0", port = _port,
+                            assets = _routes.Count, cachedAssetBytes = cachedBytes, modelDelivery = "streamed", runtime = Environment.Version.ToString() });
+                        WriteResponse(stream, "200 OK", "application/json; charset=utf-8", Encoding.UTF8.GetBytes(details));
                         return;
                     }
                     if (string.Equals(path, "/api/open", StringComparison.OrdinalIgnoreCase))
@@ -451,6 +509,7 @@ namespace SplitAndMergeLauncher
                             List<string> otherDirs = new List<string>();
                             foreach (string s in subs)
                             {
+                                if ((File.GetAttributes(s) & FileAttributes.ReparsePoint) != 0) continue;
                                 string name = Path.GetFileName(s);
                                 int n;
                                 if (int.TryParse(name, out n))
@@ -463,34 +522,18 @@ namespace SplitAndMergeLauncher
                             foreach (var s in otherDirs) folders.Add(s);
                         }
                         string defaultFolder = folders.Count > 0 ? folders[0] : "";
-                        StringBuilder sb = new StringBuilder();
-                        sb.Append("{\"folders\":[");
-                        for (int i = 0; i < folders.Count; i++)
-                        {
-                            if (i > 0) sb.Append(",");
-                            sb.Append("\"").Append(folders[i]).Append("\"");
-                        }
-                        sb.Append("],\"defaultFolder\":\"").Append(defaultFolder).Append("\"}");
-                        byte[] jsonBytes = Encoding.UTF8.GetBytes(sb.ToString());
+                        byte[] jsonBytes = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(new { folders = folders, defaultFolder = defaultFolder }));
                         WriteResponse(stream, "200 OK", "application/json; charset=utf-8", jsonBytes);
                         return;
                     }
                     if (string.Equals(path, "/api/save-image", StringComparison.OrdinalIgnoreCase))
                     {
-                        int contentLen = 0;
-                        string lenHeader = "Content-Length:";
-                        int clIdx = headerText.IndexOf(lenHeader, StringComparison.OrdinalIgnoreCase);
-                        if (clIdx >= 0)
-                        {
-                            int endL = headerText.IndexOf("\r\n", clIdx);
-                            if (endL > clIdx)
-                            {
-                                string lenStr = headerText.Substring(clIdx + lenHeader.Length, endL - (clIdx + lenHeader.Length)).Trim();
-                                int.TryParse(lenStr, out contentLen);
-                            }
-                        }
-
-                        int headerEnd = headerText.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                        int contentLen;
+                        string length, contentType;
+                        if (!headers.TryGetValue("Content-Type", out contentType) || !contentType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
+                        { WriteError(stream, "415 Unsupported Media Type", "Use application/json."); return; }
+                        if (!headers.TryGetValue("Content-Length", out length) || !int.TryParse(length, out contentLen) || contentLen <= 0 || contentLen > 134217728)
+                        { WriteError(stream, "413 Payload Too Large", "Limite de envio: 128 MiB."); return; }
                         int bodyStartInBuf = headerEnd + 4;
                         int alreadyRead = totalRead - bodyStartInBuf;
                         byte[] bodyBytes = new byte[contentLen];
@@ -505,46 +548,49 @@ namespace SplitAndMergeLauncher
                             if (r <= 0) break;
                             curBodyRead += r;
                         }
+                        if (curBodyRead != contentLen) { WriteError(stream, "400 Bad Request", "Corpo incompleto."); return; }
 
                         string bodyStr = Encoding.UTF8.GetString(bodyBytes, 0, curBodyRead);
-                        string folder = ExtractJsonField(bodyStr, "folder");
-                        string filename = ExtractJsonField(bodyStr, "filename");
-                        string dataUrl = ExtractJsonField(bodyStr, "dataUrl");
+                        JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 134217728 };
+                        Dictionary<string, object> request = json.Deserialize<Dictionary<string, object>>(bodyStr);
+                        string folder = ReadString(request, "folder");
+                        string filename = ReadString(request, "filename");
+                        string dataUrl = ReadString(request, "dataUrl");
 
                         if (string.IsNullOrEmpty(filename)) filename = "imagem_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".png";
+                        ValidatePathComponent(filename);
                         if (!filename.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) filename += ".png";
-                        filename = Path.GetFileName(filename);
+                        ValidatePathComponent(filename);
 
                         string dataRoot = GetDataRoot();
-                        string targetDir = string.IsNullOrEmpty(folder) ? dataRoot : Path.Combine(dataRoot, folder.Trim('\\', '/'));
+                        string targetDir = ResolveContainedPath(dataRoot, folder);
                         Directory.CreateDirectory(targetDir);
-                        string targetPath = Path.Combine(targetDir, filename);
+                        string targetPath = ResolveContainedPath(targetDir, filename);
 
-                        if (dataUrl.Contains(","))
-                        {
-                            dataUrl = dataUrl.Substring(dataUrl.IndexOf(',') + 1);
-                        }
+                        const string pngPrefix = "data:image/png;base64,";
+                        if (!dataUrl.StartsWith(pngPrefix, StringComparison.Ordinal)) throw new InvalidDataException("Imagem PNG obrigatoria.");
+                        dataUrl = dataUrl.Substring(pngPrefix.Length);
                         byte[] imageBytes = Convert.FromBase64String(dataUrl);
+                        byte[] signature = new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 };
+                        if (imageBytes.Length < signature.Length) throw new InvalidDataException("PNG invalido.");
+                        for (int i = 0; i < signature.Length; i++) if (imageBytes[i] != signature[i]) throw new InvalidDataException("PNG invalido.");
                         File.WriteAllBytes(targetPath, imageBytes);
 
                         string relPath = string.IsNullOrEmpty(folder) ? ("data/" + filename) : ("data/" + folder + "/" + filename);
-                        string resJson = "{\"ok\":true,\"path\":\"" + relPath.Replace("\\", "/") + "\",\"fullPath\":\"" + targetPath.Replace("\\", "\\\\") + "\",\"bytes\":" + imageBytes.Length + "}";
+                        string resJson = json.Serialize(new { ok = true, path = relPath.Replace("\\", "/"), fullPath = targetPath, bytes = imageBytes.Length });
                         WriteResponse(stream, "200 OK", "application/json; charset=utf-8", Encoding.UTF8.GetBytes(resJson));
                         return;
                     }
                     if (string.Equals(path, "/api/open-data-folder", StringComparison.OrdinalIgnoreCase))
                     {
                         string folder = "";
-                        int fIdx = rawTarget.IndexOf("folder=", StringComparison.OrdinalIgnoreCase);
-                        if (fIdx >= 0)
+                        if (qIdx >= 0)
                         {
-                            string sub = rawTarget.Substring(fIdx + 7);
-                            int amp = sub.IndexOf('&');
-                            if (amp >= 0) sub = sub.Substring(0, amp);
-                            folder = Uri.UnescapeDataString(sub).Trim('\\', '/');
+                            foreach (string field in rawTarget.Substring(qIdx + 1).Split('&'))
+                                if (field.StartsWith("folder=", StringComparison.Ordinal)) folder = Uri.UnescapeDataString(field.Substring(7));
                         }
                         string dataRoot = GetDataRoot();
-                        string targetDir = string.IsNullOrEmpty(folder) ? dataRoot : Path.Combine(dataRoot, folder);
+                        string targetDir = ResolveContainedPath(dataRoot, folder);
                         Directory.CreateDirectory(targetDir);
                         try { Process.Start("explorer.exe", "\"" + targetDir + "\""); } catch { }
                         WriteResponse(stream, "200 OK", "application/json; charset=utf-8", Encoding.UTF8.GetBytes("{\"ok\":true}"));
@@ -560,7 +606,7 @@ namespace SplitAndMergeLauncher
                             _lastHeartbeatUtc = DateTime.UtcNow;
                             _pendingCloseUtc = DateTime.MinValue;
                         }
-                        WriteResponse(stream, "200 OK", entry.ContentType, entry.Data);
+                        WriteAssetResponse(stream, entry, parts[0] == "HEAD");
                     }
                     else
                     {
@@ -569,14 +615,35 @@ namespace SplitAndMergeLauncher
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // Ignore client socket resets
+                try { WriteError(client.GetStream(), "400 Bad Request", ex is IOException ? "Falha de acesso ao arquivo." : "Dados ou caminho invalidos."); } catch { }
             }
             finally
             {
                 try { client.Close(); } catch { }
             }
+        }
+
+        private static void WriteAssetResponse(NetworkStream stream, ResourceEntry entry, bool headersOnly)
+        {
+            string header = "HTTP/1.1 200 OK\r\nContent-Type: " + entry.ContentType + "\r\nContent-Length: " + entry.Length +
+                "\r\nCache-Control: " + (entry.Immutable ? "public, max-age=31536000, immutable" : "no-cache") +
+                "\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
+            byte[] bytes = Encoding.ASCII.GetBytes(header);
+            stream.Write(bytes, 0, bytes.Length);
+            if (!headersOnly)
+            {
+                if (entry.Data != null) stream.Write(entry.Data, 0, entry.Data.Length);
+                else using (Stream source = Assembly.GetExecutingAssembly().GetManifestResourceStream(entry.ResourceName))
+                    source.CopyTo(stream, 65536);
+            }
+            stream.Flush();
+        }
+
+        private static void LogStartupFailure(string area, Exception error)
+        {
+            try { File.AppendAllText(_diagnosticsPath, DateTime.UtcNow.ToString("o") + " " + area + ": " + error + Environment.NewLine); } catch { }
         }
 
         private static void WriteResponse(NetworkStream stream, string status, string contentType, byte[] body)
@@ -597,68 +664,77 @@ namespace SplitAndMergeLauncher
             stream.Flush();
         }
 
+        private static void WriteError(NetworkStream stream, string status, string message)
+        {
+            byte[] discard = new byte[8192];
+            int drained = 0;
+            while (stream.DataAvailable && drained < 65536)
+            {
+                int count = stream.Read(discard, 0, discard.Length);
+                if (count <= 0) break;
+                drained += count;
+            }
+            string json = new JavaScriptSerializer().Serialize(new { ok = false, error = message });
+            WriteResponse(stream, status, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(json));
+        }
+
+        private static string ReadString(Dictionary<string, object> request, string key)
+        {
+            object value;
+            if (request == null || !request.TryGetValue(key, out value) || value == null) return "";
+            string text = value as string;
+            if (text == null) throw new InvalidDataException("Campo de texto invalido.");
+            return text;
+        }
+
+        private static void ValidatePathComponent(string component)
+        {
+            if (string.IsNullOrEmpty(component) || component == "." || component == ".." ||
+                component.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || component.EndsWith(".") || component.EndsWith(" ") ||
+                System.Text.RegularExpressions.Regex.IsMatch(component, @"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                throw new InvalidDataException("Nome de arquivo ou pasta invalido.");
+        }
+
+        private static string ResolveContainedPath(string root, string relative)
+        {
+            string basePath = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (Path.IsPathRooted(relative)) throw new InvalidDataException("Caminho absoluto nao permitido.");
+            string current = basePath;
+            if (File.Exists(current) || Directory.Exists(current))
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) throw new InvalidDataException("Links de pasta nao permitidos.");
+            if (!string.IsNullOrEmpty(relative))
+            {
+                foreach (string part in relative.Replace('/', '\\').Split('\\'))
+                {
+                    ValidatePathComponent(part);
+                    current = Path.Combine(current, part);
+                    if (File.Exists(current) || Directory.Exists(current))
+                        if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) throw new InvalidDataException("Links nao permitidos.");
+                }
+            }
+            string fullPath = Path.GetFullPath(current);
+            if (!string.Equals(fullPath, basePath, StringComparison.OrdinalIgnoreCase) &&
+                !fullPath.StartsWith(basePath + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Caminho fora da pasta permitida.");
+            return fullPath;
+        }
+
         private static string GetDataRoot()
         {
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
             string dir1 = Path.Combine(baseDir, "data");
-            if (Directory.Exists(dir1)) return dir1;
-
-            string cwd = Directory.GetCurrentDirectory();
-            string dir2 = Path.Combine(cwd, "data");
-            if (Directory.Exists(dir2)) return dir2;
+            if (Directory.Exists(dir1)) return ResolveContainedPath(dir1, "");
 
             try
             {
                 Directory.CreateDirectory(dir1);
-                return dir1;
+                return ResolveContainedPath(dir1, "");
             }
             catch
             {
-                Directory.CreateDirectory(dir2);
-                return dir2;
-            }
-        }
-
-        private static string ExtractJsonField(string json, string key)
-        {
-            string pattern = "\"" + key + "\"";
-            int idx = json.IndexOf(pattern, StringComparison.OrdinalIgnoreCase);
-            if (idx < 0) return "";
-            int colon = json.IndexOf(':', idx + pattern.Length);
-            if (colon < 0) return "";
-            int startVal = colon + 1;
-            while (startVal < json.Length && char.IsWhiteSpace(json[startVal])) startVal++;
-            if (startVal >= json.Length) return "";
-            if (json[startVal] == '\"')
-            {
-                startVal++;
-                StringBuilder sb = new StringBuilder();
-                for (int i = startVal; i < json.Length; i++)
-                {
-                    if (json[i] == '\\' && i + 1 < json.Length)
-                    {
-                        sb.Append(json[i + 1]);
-                        i++;
-                    }
-                    else if (json[i] == '\"')
-                    {
-                        break;
-                    }
-                    else
-                    {
-                        sb.Append(json[i]);
-                    }
-                }
-                return sb.ToString();
-            }
-            else
-            {
-                int endVal = startVal;
-                while (endVal < json.Length && json[endVal] != ',' && json[endVal] != '}' && !char.IsWhiteSpace(json[endVal]))
-                {
-                    endVal++;
-                }
-                return json.Substring(startVal, endVal - startVal);
+                string fallback = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SplitAndMergeStudio", "data");
+                Directory.CreateDirectory(fallback);
+                return ResolveContainedPath(fallback, "");
             }
         }
 
@@ -736,9 +812,10 @@ namespace SplitAndMergeLauncher
                     }
                     return;
                 }
-                catch
+                catch (Exception ex)
                 {
                     // Fall back to default system browser below
+                    LogStartupFailure("browser-app-window", ex);
                 }
             }
 
@@ -749,6 +826,7 @@ namespace SplitAndMergeLauncher
             }
             catch (Exception ex)
             {
+                LogStartupFailure("browser-default", ex);
                 MessageBox.Show(
                     "Servidor ativo em " + url + "\nAbra esse endereco no navegador.\n(" + ex.Message + ")",
                     "Split & Merge Studio",

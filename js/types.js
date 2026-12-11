@@ -21,6 +21,7 @@
  *   height: number,
  *   name: string,
  *   _diskBytes?: { data: ArrayBuffer, type: string } | null,
+ *   _originalBytes?: { data: ArrayBuffer, type: string } | null,
  *   _wasDownscaled?: boolean,
  *   _origWidth?: number,
  *   _origHeight?: number,

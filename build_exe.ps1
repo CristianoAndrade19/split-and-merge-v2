@@ -178,7 +178,7 @@ $icoWriter.Dispose()
 $icoStream.Dispose()
 
 # ---------------------------------------------------------------------------
-# 2. Compile Single Self-Contained Windows Executable via Built-in csc.exe
+# 2. Compile launcher with embedded web assets (uses an installed browser)
 # ---------------------------------------------------------------------------
 $cscCandidates = @(
   "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe",
@@ -189,22 +189,36 @@ if (!$csc) {
   throw "Compilador C# nativo do Windows (csc.exe) nao encontrado em $env:WINDIR\Microsoft.NET."
 }
 
-$resArgs = @(
-  "/resource:`"$(Join-Path $Root 'index.html')`",app.index.html",
-  "/resource:`"$(Join-Path $Root 'css\styles.css')`",app.css.styles.css",
-  "/resource:`"$(Join-Path $Root 'js\prompts.js')`",app.js.prompts.js",
-  "/resource:`"$(Join-Path $Root 'prompt_original_hair.txt')`",app.prompt_original_hair.txt",
-  "/resource:`"$(Join-Path $Root 'prompt_reference_hair.txt')`",app.prompt_reference_hair.txt",
-  "/resource:`"$(Join-Path $Root 'js\types.js')`",app.js.types.js",
-  "/resource:`"$(Join-Path $Root 'js\geometry.js')`",app.js.geometry.js",
-  "/resource:`"$(Join-Path $Root 'js\imageOps.js')`",app.js.imageOps.js",
-  "/resource:`"$(Join-Path $Root 'js\seamMerge.js')`",app.js.seamMerge.js",
-  "/resource:`"$(Join-Path $Root 'js\skinMatch.js')`",app.js.skinMatch.js",
-  "/resource:`"$(Join-Path $Root 'js\viewport.js')`",app.js.viewport.js",
-  "/resource:`"$(Join-Path $Root 'js\storage.js')`",app.js.storage.js",
-  "/resource:`"$(Join-Path $Root 'js\app.js')`",app.js.app.js",
-  "/resource:`"$IcoPath`",app.favicon.ico"
-)
+# Validate pinned models and refresh the deterministic manifest used for offline verification.
+. (Join-Path $Root 'prepare_assets.ps1') -Root $Root
+
+# One manifest drives both embedding and routing, including newly added modules.
+$assetFiles = @('index.html', 'sw.js', 'manifest.webmanifest', 'prompt_original_hair.txt', 'prompt_reference_hair.txt')
+foreach ($assetDir in @('js', 'css', 'assets')) {
+  $assetFiles += Get-ChildItem -LiteralPath (Join-Path $Root $assetDir) -Recurse -File | ForEach-Object {
+    $_.FullName.Substring($Root.Length + 1).Replace('\', '/')
+  }
+}
+$resArgs = @()
+$manifestLines = @()
+$assetIndex = 0
+foreach ($relative in ($assetFiles | Sort-Object -Unique)) {
+  $assetPath = Join-Path $Root $relative
+  if (!(Test-Path -LiteralPath $assetPath -PathType Leaf)) { throw "Ativo ausente: $relative" }
+  $resourceName = if ($relative -eq 'index.html') { 'app.index.html' } else { 'app.asset.' + $assetIndex }
+  $resArgs += "/resource:`"$assetPath`",$resourceName"
+  $assetInfo = Get-Item -LiteralPath $assetPath
+  $assetHash = Get-AssetSha256 $assetPath
+  $manifestLines += "/$relative`t$resourceName`t$($assetInfo.Length)`t$assetHash"
+  $assetIndex++
+}
+$resArgs += "/resource:`"$IcoPath`",app.favicon.ico"
+$iconInfo = Get-Item -LiteralPath $IcoPath
+$iconHash = Get-AssetSha256 $IcoPath
+$manifestLines += "/favicon.ico`tapp.favicon.ico`t$($iconInfo.Length)`t$iconHash"
+$assetManifest = Join-Path ([System.IO.Path]::GetTempPath()) ("splitmerge-assets-" + [guid]::NewGuid().ToString('N') + '.txt')
+[System.IO.File]::WriteAllLines($assetManifest, $manifestLines, (New-Object System.Text.UTF8Encoding($false)))
+$resArgs += "/resource:`"$assetManifest`",app.assets.manifest"
 
 $compileArgs = @(
   "/nologo",
@@ -215,15 +229,36 @@ $compileArgs = @(
   "/win32icon:`"$IcoPath`"",
   "/r:System.dll",
   "/r:System.Core.dll",
+  "/r:System.Web.Extensions.dll",
   "/r:System.Drawing.dll",
   "/r:System.Windows.Forms.dll"
 ) + $resArgs + @("`"$CsPath`"")
 
 Write-Host "Compilando executavel unico: $OutExe ..." -ForegroundColor Cyan
-$proc = Start-Process -FilePath $csc -ArgumentList $compileArgs -NoNewWindow -Wait -PassThru
+try {
+  $proc = Start-Process -FilePath $csc -ArgumentList $compileArgs -WindowStyle Hidden -Wait -PassThru
+} finally {
+  Remove-Item -LiteralPath $assetManifest -Force -ErrorAction SilentlyContinue
+}
 if ($proc.ExitCode -ne 0) {
   throw "Falha na compilacao com csc.exe (codigo $($proc.ExitCode))."
 }
 
+# Verify the actual binary, including embedded models, before reporting success.
+$compiledAssembly = [System.Reflection.Assembly]::ReflectionOnlyLoadFrom($OutExe)
+if ($compiledAssembly.GetName().Version.ToString() -ne '4.1.0.0') { throw 'Versao inesperada no executavel.' }
+foreach ($line in $manifestLines) {
+  $fields = $line.Split("`t")
+  $resourceStream = $compiledAssembly.GetManifestResourceStream($fields[1])
+  if (!$resourceStream) { throw "Recurso compilado ausente: $($fields[0])" }
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    if ($resourceStream.Length -ne [long]$fields[2]) { throw "Tamanho compilado incorreto: $($fields[0])" }
+    $actualHash = [System.BitConverter]::ToString($sha.ComputeHash($resourceStream)).Replace('-', '').ToLowerInvariant()
+    if ($actualHash -ne $fields[3]) { throw "SHA-256 compilado incorreto: $($fields[0])" }
+  } finally { $sha.Dispose(); $resourceStream.Dispose() }
+}
+
 $exeInfo = Get-Item $OutExe
+Write-Host ("Integridade SHA-256 confirmada: {0} recursos." -f $manifestLines.Count) -ForegroundColor Green
 Write-Host ("SUCESSO! Executavel unico gerado: {0} ({1:N1} KB)" -f $exeInfo.FullName, ($exeInfo.Length / 1KB)) -ForegroundColor Green

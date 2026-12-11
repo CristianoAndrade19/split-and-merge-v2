@@ -1008,7 +1008,7 @@
       this.canvas.addEventListener('pointercancel', finishPointer);
 
       window.addEventListener('keydown', (e) => {
-        if (e.code === 'Space' && !this._isTypingTarget(e.target)) {
+        if (e.code === 'Space' && !e.defaultPrevented && !this._isTypingTarget(e.target)) {
           if (!this.spacePressed) {
             this.spacePressed = true;
             this._updateCursor();
@@ -1027,8 +1027,9 @@
 
     _isTypingTarget(target) {
       if (!target || !(target instanceof HTMLElement)) return false;
-      const tag = target.tagName;
-      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+      return target.isContentEditable || !!target.closest(
+        'input, textarea, select, button, a[href], summary, [role="button"], [role="tab"], [role="slider"], [contenteditable="true"]'
+      );
     }
 
     _updateCompareFromScreenX(sx) {
@@ -1134,6 +1135,12 @@
     }
 
     _draw() {
+      const started = performance.now();
+      try { this._drawFrame(); }
+      finally { global.SplitMergeDiagnostics?.record('viewport.draw', performance.now() - started); }
+    }
+
+    _drawFrame() {
       const ctx = this.ctx;
       if (!ctx) return;
       const dpr = this._getDpr();

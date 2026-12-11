@@ -821,13 +821,16 @@
     const mid2 = { x: (eye2L.x + eye2R.x) * 0.5, y: (eye2L.y + eye2R.y) * 0.5 };
 
     const fitScale = Math.min(fullW / Math.max(1, srcW), fullH / Math.max(1, srcH));
-    const effectiveScale = ipd1 / ipd2;
-    const scale = Math.max(0.1, Math.min(8, effectiveScale / fitScale));
+    // Use the transform that will actually be returned when positioning the eyes.
+    // A limited (or rounded) scale must not retain translation from the unlimited fit.
+    const scale = Math.round(Math.max(0.1, Math.min(8, ipd1 / ipd2 / fitScale)) * 1000) / 1000;
+    const effectiveScale = fitScale * scale;
 
     let rotRad = angle1 - angle2;
     while (rotRad > Math.PI) rotRad -= Math.PI * 2;
     while (rotRad < -Math.PI) rotRad += Math.PI * 2;
-    const rotation = (rotRad * 180) / Math.PI;
+    const rotation = Math.round(((rotRad * 180) / Math.PI) * 10) / 10;
+    rotRad = (rotation * Math.PI) / 180;
 
     // Vector from raw source center to source eye midpoint
     const rawCenter = { x: srcW * 0.5, y: srcH * 0.5 };
@@ -848,8 +851,8 @@
     const ty = worldCenterY - fullH * 0.5;
 
     return {
-      scale: Math.round(scale * 1000) / 1000,
-      rotation: Math.round(rotation * 10) / 10,
+      scale,
+      rotation,
       x: Math.round(tx * 10) / 10,
       y: Math.round(ty * 10) / 10,
       ipd1: Math.round(ipd1 * 10) / 10,

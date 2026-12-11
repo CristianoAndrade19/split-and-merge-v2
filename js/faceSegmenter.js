@@ -6,27 +6,15 @@
 
   const Geo = global.SplitMergeGeometry;
 
-  /**
-   * MediaPipe Tasks Vision sources (pinned first, latest fallback) + Selfie Multiclass 256x256 model.
-   * Loaded lazily ONLY when the user triggers AI face/head detection in Step 1 so startup & Steps 2-6
-   * use zero extra RAM or network traffic.
-   */
-  const VISION_SOURCES = [
-    {
-      esm: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs',
-      wasm: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm',
-    },
-    {
-      esm: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/vision_bundle.mjs',
-      wasm: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm',
-    },
-  ];
-
-  const MODEL_URL =
-    'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite';
-
-  const LANDMARK_MODEL_URL =
-    'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+  // Fixed, locally bundled assets: inference has no CDN dependency.
+  const ASSET_BASE = typeof document !== 'undefined' && document.baseURI
+    ? new URL('./assets/vendor/', document.baseURI).href : 'assets/vendor/';
+  const VISION_SOURCES = [{
+    esm: ASSET_BASE + 'mediapipe-0.10.18/vision_bundle.mjs',
+    wasm: ASSET_BASE + 'mediapipe-0.10.18/wasm',
+  }];
+  const MODEL_URL = ASSET_BASE + 'models/selfie_multiclass_256x256-float32-v1.tflite';
+  const LANDMARK_MODEL_URL = ASSET_BASE + 'models/face_landmarker-float16-v1.task';
 
   const DEFAULT_LABELS = ['background', 'hair', 'body-skin', 'face-skin', 'clothes', 'others'];
 
@@ -46,6 +34,7 @@
    */
   function _setCustomRunner(fn) {
     _customRunner = typeof fn === 'function' ? fn : null;
+    releaseResources();
   }
 
   /**
@@ -55,6 +44,7 @@
    */
   function _setCustomLandmarkRunner(fn) {
     _customLandmarkRunner = typeof fn === 'function' ? fn : null;
+    releaseResources();
   }
 
   /**
@@ -71,8 +61,8 @@
         if (onProgress) {
           onProgress(
             i === 0
-              ? 'Carregando motor MediaPipe (~16 MB na 1ª vez)...'
-              : 'Tentando servidor alternativo MediaPipe...'
+              ? 'Carregando motor MediaPipe local...'
+              : 'Carregando motor MediaPipe local...'
           );
         }
         const mod = await import(src.esm);
@@ -93,115 +83,227 @@
     throw lastErr || new Error('Falha ao carregar MediaPipe Tasks Vision.');
   }
 
-  /**
-   * Runs MediaPipe Selfie Multiclass segmentation on a compact copy of sourceCanvas or HTMLImageElement,
-   * extracts a plain Uint8Array category map (0..5), and IMMEDIATELY closes the TFLite segmenter
-   * & WASM mask handles so iPhone Safari / WebKit reclaims all GPU/WASM memory at once.
-   *
-   * @param {HTMLCanvasElement | HTMLImageElement} source
-   * @param {(msg: string) => void} [onProgress]
-   * @returns {Promise<{ categories: Uint8Array, width: number, height: number, labels: string[] }>}
-   */
-  async function segmentImageCategories(source, onProgress) {
-    const srcW = source ? (/** @type {HTMLImageElement} */ (source).naturalWidth || source.width || 0) : 0;
-    const srcH = source ? (/** @type {HTMLImageElement} */ (source).naturalHeight || source.height || 0) : 0;
-    if (!source || srcW < 2 || srcH < 2) {
-      throw new Error('Imagem inválida para detecção.');
+  let modelQueue = Promise.resolve();
+  let activeModel = null;
+  let modelBusy = false;
+  let releaseRequested = false;
+  let idleTimer = 0;
+  let detectorWorker = null;
+  let detectorWorkerId = 0;
+  let workerModelKind = '';
+  let workerIdleTimer = 0;
+  let workerDisabled = false;
+  let detectorGeneration = 0;
+  const workerJobs = new Map();
+  const resultCache = [];
+  const detectorStats = { cacheHits: 0, modelLoads: 0, inferences: 0, lastMs: 0, delegate: '' };
+
+  function closeModel() {
+    clearTimeout(idleTimer);
+    if (activeModel) {
+      try { activeModel.instance.close(); } catch (_) {}
+      activeModel = null;
     }
+  }
 
-    if (_customRunner) {
-      return await _customRunner(/** @type {HTMLCanvasElement} */ (source), onProgress);
+  function releaseResources() {
+    detectorGeneration++;
+    resultCache.length = 0;
+    releaseRequested = true;
+    if (!modelBusy) closeModel();
+    clearTimeout(workerIdleTimer);
+    if (detectorWorker) detectorWorker.terminate();
+    detectorWorker = null;
+    workerModelKind = '';
+    for (const job of workerJobs.values()) {
+      clearTimeout(job.timer);
+      job.reject(new DOMException('Análise cancelada.', 'AbortError'));
     }
+    workerJobs.clear();
+  }
 
-    const { ImageSegmenter, fileset } = await loadVisionBackend(onProgress);
-
-    if (onProgress) {
-      onProgress('Inicializando modelo Selfie Multiclass...');
+  function failDetectorWorker(reason) {
+    if (detectorWorker) detectorWorker.terminate();
+    detectorWorker = null;
+    workerModelKind = '';
+    workerDisabled = true;
+    for (const job of workerJobs.values()) {
+      clearTimeout(job.timer);
+      job.resolve(null);
     }
+    workerJobs.clear();
+    detectorStats.workerError = reason;
+  }
 
-    let segmenter = null;
-    try {
+  function runWorkerInference(kind, pixels, width, height, onProgress) {
+    if (workerDisabled || typeof Worker === 'undefined' || typeof OffscreenCanvas === 'undefined' ||
+        !['http:', 'https:'].includes(location.protocol)) return Promise.resolve(null);
+    if (!detectorWorker) {
       try {
-        segmenter = await ImageSegmenter.createFromOptions(fileset, {
-          baseOptions: {
-            modelAssetPath: MODEL_URL,
-            delegate: 'GPU',
-          },
-          runningMode: 'IMAGE',
-          outputCategoryMask: true,
-          outputConfidenceMasks: false,
-        });
-      } catch (_) {
-        // Fallback cleanly to CPU delegate (needed on some iOS WebGL/headless contexts)
-        segmenter = await ImageSegmenter.createFromOptions(fileset, {
-          baseOptions: {
-            modelAssetPath: MODEL_URL,
-            delegate: 'CPU',
-          },
-          runningMode: 'IMAGE',
-          outputCategoryMask: true,
-          outputConfidenceMasks: false,
-        });
+        detectorWorker = new Worker(new URL('./js/faceWorker.js', document.baseURI));
+        detectorWorker.onerror = () => failDetectorWorker('O detector em segundo plano não pôde iniciar.');
+        detectorWorker.onmessageerror = () => failDetectorWorker('Resposta inválida do detector.');
+        detectorWorker.onmessage = (event) => {
+          const message = event.data;
+          const job = workerJobs.get(message.id);
+          if (!job) return;
+          if (message.progress) { if (job.onProgress) job.onProgress(message.progress); return; }
+          clearTimeout(job.timer);
+          workerJobs.delete(message.id);
+          if (!message.ok) { job.resolve(null); failDetectorWorker(message.error); return; }
+          detectorStats.modelLoads += message.createdModel ? 1 : 0;
+          detectorStats.inferences++;
+          detectorStats.lastMs = message.elapsedMs;
+          detectorStats.delegate = message.delegate;
+          detectorStats.backend = 'worker';
+          workerModelKind = job.kind;
+          job.resolve(message.result);
+          if (!workerJobs.size) workerIdleTimer = setTimeout(() => {
+            if (detectorWorker) detectorWorker.terminate();
+            detectorWorker = null;
+            workerModelKind = '';
+          }, 20000);
+        };
+      } catch (error) { failDetectorWorker(error.message); return Promise.resolve(null); }
+    }
+    clearTimeout(workerIdleTimer);
+    const id = ++detectorWorkerId;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => failDetectorWorker('Tempo limite do detector em segundo plano.'), 45000);
+      workerJobs.set(id, { resolve, reject, timer, kind, onProgress });
+      const copy = pixels.slice().buffer;
+      try { detectorWorker.postMessage({ id, kind, pixels: copy, width, height }, [copy]); }
+      catch (error) { failDetectorWorker(error.message); }
+    });
+  }
+
+  async function withModel(kind, onProgress, infer, generation) {
+    const task = async () => {
+      if (generation !== detectorGeneration) throw new DOMException('Análise cancelada.', 'AbortError');
+      modelBusy = true;
+      releaseRequested = false;
+      clearTimeout(idleTimer);
+      try {
+        const vision = await loadVisionBackend(onProgress);
+        if (generation !== detectorGeneration) throw new DOMException('Análise cancelada.', 'AbortError');
+        if (!activeModel || activeModel.kind !== kind) {
+          closeModel(); // At most one WASM model is retained at a time.
+          const factory = kind === 'segment' ? vision.ImageSegmenter : vision.FaceLandmarker;
+          if (!factory) throw new Error('Modelo MediaPipe indisponível.');
+          const options = kind === 'segment'
+            ? { runningMode: 'IMAGE', outputCategoryMask: true, outputConfidenceMasks: false }
+            : { runningMode: 'IMAGE', numFaces: 1, outputFacialTransformationMatrixes: true };
+          const modelAssetPath = kind === 'segment' ? MODEL_URL : LANDMARK_MODEL_URL;
+          if (onProgress) onProgress(kind === 'segment' ? 'Preparando segmentação local...' : 'Preparando landmarks locais...');
+          let instance;
+          try {
+            instance = await factory.createFromOptions(vision.fileset, { ...options, baseOptions: { modelAssetPath, delegate: 'GPU' } });
+            detectorStats.delegate = 'GPU';
+          } catch (_) {
+            instance = await factory.createFromOptions(vision.fileset, { ...options, baseOptions: { modelAssetPath, delegate: 'CPU' } });
+            detectorStats.delegate = 'CPU';
+          }
+          activeModel = { kind, instance };
+          detectorStats.modelLoads++;
+        }
+        if (generation !== detectorGeneration) throw new DOMException('Análise cancelada.', 'AbortError');
+        const start = performance.now();
+        const result = infer(activeModel.instance);
+        detectorStats.lastMs = Math.round(performance.now() - start);
+        detectorStats.inferences++;
+        detectorStats.backend = 'main';
+        return result;
+      } catch (error) {
+        closeModel();
+        throw error;
+      } finally {
+        modelBusy = false;
+        if (releaseRequested || (typeof document !== 'undefined' && document.hidden)) closeModel();
+        else idleTimer = setTimeout(closeModel, 20000);
       }
+    };
+    const next = modelQueue.then(task, task);
+    modelQueue = next.catch(() => {});
+    return next;
+  }
 
-      // Cap input image to 512px max edge: Selfie Multiclass natively runs at 256x256,
-      // so 512px preserves crisp aspect ratio while using minimal WebGL/RAM memory.
-      const maxEdge = 512;
-      const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
-      const runW = Math.max(16, Math.round(srcW * scale));
-      const runH = Math.max(16, Math.round(srcH * scale));
+  function cloneResult(result) {
+    if (typeof structuredClone === 'function') return structuredClone(result);
+    if (result.categories) return { ...result, categories: result.categories.slice(), labels: result.labels.slice() };
+    return JSON.parse(JSON.stringify(result));
+  }
 
-      const tmpCanvas = document.createElement('canvas');
-      tmpCanvas.width = runW;
-      tmpCanvas.height = runH;
-      const tCtx = tmpCanvas.getContext('2d');
-      if (tCtx) {
-        tCtx.imageSmoothingEnabled = true;
-        tCtx.imageSmoothingQuality = 'high';
-        tCtx.drawImage(source, 0, 0, runW, runH);
+  function equalPixels(first, second) {
+    if (first.length !== second.length) return false;
+    const a = new Uint32Array(first.buffer, first.byteOffset, first.length / 4);
+    const b = new Uint32Array(second.buffer, second.byteOffset, second.length / 4);
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+
+  async function runDetector(kind, source, onProgress, infer) {
+    const generation = detectorGeneration;
+    const srcW = source ? (source.naturalWidth || source.width || 0) : 0;
+    const srcH = source ? (source.naturalHeight || source.height || 0) : 0;
+    if (srcW < 2 || srcH < 2) throw new Error('Imagem inválida para detecção.');
+    const scale = Math.min(1, 512 / Math.max(srcW, srcH));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(16, Math.round(srcW * scale));
+    canvas.height = Math.max(16, Math.round(srcH * scale));
+    try {
+      const context = canvas.getContext('2d', { willReadFrequently: true });
+      if (!context) throw new Error('Canvas indisponível para detecção.');
+      context.imageSmoothingEnabled = true;
+      context.imageSmoothingQuality = 'high';
+      context.drawImage(source, 0, 0, canvas.width, canvas.height);
+      const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+      // Compare the exact detector input, so edits to an existing canvas cannot reuse stale results.
+      const cached = resultCache.find((entry) => entry.kind === kind && entry.srcW === srcW &&
+        entry.srcH === srcH && equalPixels(pixels, entry.pixels));
+      if (cached) {
+        detectorStats.cacheHits++;
+        resultCache.splice(resultCache.indexOf(cached), 1);
+        resultCache.push(cached);
+        if (onProgress) onProgress('Análise reutilizada para esta imagem.');
+        return cloneResult(cached.result);
       }
+      const workerResult = await runWorkerInference(kind, pixels, canvas.width, canvas.height, onProgress);
+      const result = workerResult
+        ? (kind === 'segment' ? workerResult : infer({ detect: () => workerResult }, canvas, srcW, srcH))
+        : await withModel(kind, onProgress, (model) => infer(model, canvas, srcW, srcH), generation);
+      if (generation !== detectorGeneration) throw new DOMException('Análise cancelada.', 'AbortError');
+      // Two compact inputs/results cap this cache at roughly 2.5 MiB.
+      resultCache.push({ kind, srcW, srcH, pixels, result: cloneResult(result) });
+      while (resultCache.length > 2) resultCache.shift();
+      return result;
+    } finally {
+      canvas.width = canvas.height = 0;
+    }
+  }
 
-      if (onProgress) {
-        onProgress('Detectando rosto, cabelo e ombros...');
-      }
-
+  async function segmentImageCategories(source, onProgress) {
+    if (_customRunner) return _customRunner(source, onProgress);
+    return runDetector('segment', source, onProgress, (segmenter, canvas) => {
+      if (onProgress) onProgress('Detectando rosto, cabelo e ombros...');
       let result = null;
       try {
-        result = segmenter.segment(tmpCanvas);
-        const catMask = result && result.categoryMask;
-        if (!catMask) {
-          throw new Error('O modelo não retornou máscara de categorias.');
-        }
-
-        const rawArr = catMask.getAsUint8Array();
-        const categories = new Uint8Array(rawArr);
-        const width = catMask.width || runW;
-        const height = catMask.height || runH;
-        const labels =
-          typeof segmenter.getLabels === 'function'
-            ? segmenter.getLabels() || DEFAULT_LABELS
-            : DEFAULT_LABELS;
-
-        return { categories, width, height, labels };
+        result = segmenter.segment(canvas);
+        const mask = result?.categoryMask;
+        if (!mask) throw new Error('O modelo não retornou máscara de categorias.');
+        const labels = typeof segmenter.getLabels === 'function' ? segmenter.getLabels() || DEFAULT_LABELS : DEFAULT_LABELS;
+        return { categories: new Uint8Array(mask.getAsUint8Array()), width: mask.width || canvas.width,
+          height: mask.height || canvas.height, labels, qualityScores: Array.from(result.qualityScores || []) };
       } finally {
         try {
-          if (result && result.categoryMask && typeof result.categoryMask.close === 'function') {
-            result.categoryMask.close();
-          }
-          if (result && typeof result.close === 'function') {
-            result.close();
-          }
+          if (result && typeof result.close === 'function') result.close();
+          else result?.categoryMask?.close();
         } catch (_) {}
-        tmpCanvas.width = 1;
-        tmpCanvas.height = 1;
       }
-    } finally {
-      try {
-        if (segmenter && typeof segmenter.close === 'function') {
-          segmenter.close();
-        }
-      } catch (_) {}
-    }
+    });
+  }
+
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => { if (document.hidden) releaseResources(); });
   }
 
   /**
@@ -1680,67 +1782,12 @@
     }
   }
 
-  /**
-   * Lazy-loads MediaPipe Face Landmarker (~3.7 MB on first use) on a compact <=512px copy,
-   * extracts eyes, nose, mouth, face oval and 3D Yaw/Pitch/Roll, and IMMEDIATELY closes handles.
-   *
-   * @param {HTMLCanvasElement | HTMLImageElement} source
-   * @param {(msg: string) => void} [onProgress]
-   */
+  /** Extracts landmarks with bounded model/input reuse; pose indicators remain heuristic. */
   async function detectFaceLandmarks3D(source, onProgress) {
-    const srcW = source ? (/** @type {HTMLImageElement} */ (source).naturalWidth || source.width || 0) : 0;
-    const srcH = source ? (/** @type {HTMLImageElement} */ (source).naturalHeight || source.height || 0) : 0;
-    if (!source || srcW < 2 || srcH < 2) {
-      throw new Error('Imagem inválida para Landmarks 3D.');
-    }
-
-    if (_customLandmarkRunner) {
-      return await _customLandmarkRunner(source, onProgress);
-    }
-
-    const { FaceLandmarker, fileset } = await loadVisionBackend(onProgress);
-    if (!FaceLandmarker) {
-      throw new Error('FaceLandmarker indisponível nesta versão do MediaPipe.');
-    }
-
-    if (onProgress) onProgress('Carregando Face Landmarker 3D (~3.7 MB)...');
-
-    let landmarker = null;
-    try {
-      try {
-        landmarker = await FaceLandmarker.createFromOptions(fileset, {
-          baseOptions: { modelAssetPath: LANDMARK_MODEL_URL, delegate: 'GPU' },
-          runningMode: 'IMAGE',
-          numFaces: 1,
-          outputFacialTransformationMatrixes: true,
-        });
-      } catch (_) {
-        landmarker = await FaceLandmarker.createFromOptions(fileset, {
-          baseOptions: { modelAssetPath: LANDMARK_MODEL_URL, delegate: 'CPU' },
-          runningMode: 'IMAGE',
-          numFaces: 1,
-          outputFacialTransformationMatrixes: true,
-        });
-      }
-
-      const maxEdge = 512;
-      const sc = Math.min(1, maxEdge / Math.max(srcW, srcH));
-      const runW = Math.max(16, Math.round(srcW * sc));
-      const runH = Math.max(16, Math.round(srcH * sc));
-      const tmp = document.createElement('canvas');
-      tmp.width = runW;
-      tmp.height = runH;
-      const tCtx = tmp.getContext('2d');
-      if (tCtx) {
-        tCtx.imageSmoothingEnabled = true;
-        tCtx.imageSmoothingQuality = 'high';
-        tCtx.drawImage(source, 0, 0, runW, runH);
-      }
-
-      if (onProgress) onProgress('Extraindo 478 pontos faciais 3D...');
-
-      try {
-        const res = landmarker.detect(tmp);
+    if (_customLandmarkRunner) return _customLandmarkRunner(source, onProgress);
+    return runDetector('landmark', source, onProgress, (landmarker, canvas, srcW, srcH) => {
+      if (onProgress) onProgress('Extraindo pontos faciais e indicadores de pose...');
+        const res = landmarker.detect(canvas);
         const lmList = res && res.faceLandmarks && res.faceLandmarks[0];
         if (!lmList || lmList.length < 264) {
           return { hasFace: false, width: srcW, height: srcH };
@@ -1803,15 +1850,7 @@
           width: srcW,
           height: srcH,
         };
-      } finally {
-        tmp.width = 1;
-        tmp.height = 1;
-      }
-    } finally {
-      try {
-        if (landmarker && typeof landmarker.close === 'function') landmarker.close();
-      } catch (_) {}
-    }
+    });
   }
 
   /**
@@ -1883,6 +1922,19 @@
     const tx = Math.round((worldCx - docW * 0.5) * 10) / 10;
     const ty = Math.round((worldCy - docH * 0.5) * 10) / 10;
 
+    let fitErrorSq = 0;
+    for (let i = 0; i < pts2Raw.length; i++) {
+      const dx = (pts2Raw[i].x - img2W * 0.5) * actualEffScale;
+      const dy = (pts2Raw[i].y - img2H * 0.5) * actualEffScale;
+      const x = docW * 0.5 + tx + dx * cosR - dy * sinR;
+      const y = docH * 0.5 + ty + dx * sinR + dy * cosR;
+      fitErrorSq += (x - pts1[i].x) ** 2 + (y - pts1[i].y) ** 2;
+    }
+    const fitErrorPx = Math.sqrt(fitErrorSq / pts2Raw.length);
+    const referenceIPD = Math.max(1, Math.hypot(lm1.rightEye.x - lm1.leftEye.x, lm1.rightEye.y - lm1.leftEye.y));
+    // Geometric agreement is not a calibrated model probability.
+    const fitConfidence = Math.max(0, Math.min(1, 1 - fitErrorPx / (referenceIPD * 0.25)));
+
     // 3D Yaw / Pitch compatibility & Flip X suggestion
     const p1 = lm1.pose || { yaw: 0, pitch: 0, roll: 0 };
     const p2 = lm2.pose || { yaw: 0, pitch: 0, roll: 0 };
@@ -1918,6 +1970,8 @@
       suggestFlipX,
       compatibility,
       compatMessage,
+      fitErrorPx: Math.round(fitErrorPx * 10) / 10,
+      fitConfidence: Math.round(fitConfidence * 100) / 100,
     };
   }
 
@@ -1992,6 +2046,8 @@
   }
 
   global.SplitMergeFaceSeg = {
+    releaseResources,
+    getDiagnostics: () => ({ ...detectorStats, activeModel: workerModelKind || activeModel?.kind || null, cachedResults: resultCache.length, cachedInputBytes: resultCache.reduce((sum, entry) => sum + entry.pixels.byteLength, 0) }),
     VISION_SOURCES,
     MODEL_URL,
     LANDMARK_MODEL_URL,

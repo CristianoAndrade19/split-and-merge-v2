@@ -69,6 +69,8 @@
           <div class="toolbar-group toolbar-modes" id="stageModeToolbar"></div>
 
           <div class="toolbar-group toolbar-zoom" id="zoomToolbar">
+            <button class="tool-pill" id="btnUndoEdit" title="Desfazer edição (Ctrl+Z)" disabled>↶</button>
+            <button class="tool-pill" id="btnRedoEdit" title="Refazer edição (Ctrl+Shift+Z)" disabled>↷</button>
             <button class="tool-pill active" id="btnToggleOverlay" title="Mostrar ou ocultar linhas de corte e máscaras">
               Guias
             </button>
@@ -80,7 +82,7 @@
         </div>
 
         <div class="canvas-wrapper" id="canvasDropWrap">
-          <canvas id="mainCanvas"></canvas>
+          <canvas id="mainCanvas" tabindex="0" aria-label="Área de edição da imagem" aria-describedby="stageHintText">Área de edição. Use os controles do painel para importar, alinhar e exportar as imagens.</canvas>
         </div>
 
         <footer class="stage-footer">
@@ -97,7 +99,7 @@
 
       <!-- Right Inspector Panel (Bottom Sheet on Mobile) -->
       <aside class="sidebar" id="sidebarPanel" data-sheet="half">
-        <div class="sheet-handle-bar" id="sheetHandleBar" role="button" aria-label="Redimensionar painel de controles">
+        <div class="sheet-handle-bar" id="sheetHandleBar" role="group" aria-label="Tamanho do painel de controles">
           <div class="sheet-pill"></div>
           <div class="sheet-bar-row">
             <span class="sheet-step-label" id="sheetStepLabel">1. imagem1 • Corpo</span>
@@ -487,9 +489,13 @@
   </div>
 
   <!-- Toast Container -->
-  <div class="toast-container" id="toastContainer"></div>
+  <div class="toast-container" id="toastContainer" role="status" aria-live="polite" aria-atomic="false"></div>
 
   <!-- App Modules (standard defer scripts work both on file:// and http://localhost!) -->
+  <script defer src="js/offline.js"></script>
+  <script defer src="js/diagnostics.js"></script>
+  <script defer src="js/projectState.js"></script>
+  <script defer src="js/editHistory.js"></script>
   <script defer src="js/geometry.js"></script>
   <script defer src="js/imageOps.js"></script>
   <script defer src="js/seamMerge.js"></script>
@@ -497,11 +503,16 @@
   <script defer src="js/detailPolish.js"></script>
   <script defer src="js/viewport.js"></script>
   <script defer src="js/prompts.js"></script>
+  <script defer src="js/projectArchive.js"></script>
   <script defer src="js/storage.js"></script>
   <script defer src="js/faceSegmenter.js"></script>
   <script defer src="js/engineBridge.js"></script>
   <script defer src="js/studioPro.js"></script>
+  <script defer src="js/exportPipeline.js"></script>
+  <script defer src="js/studioTools.js"></script>
+  <script defer src="js/desktopBridge.js"></script>
   <script defer src="js/app.js"></script>
+  <script defer src="js/accessibility.js"></script>
 </body>
 </html>
 

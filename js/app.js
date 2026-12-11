@@ -15,6 +15,7 @@
   const Engine = window.SplitMergeEngine;
   const StudioPro = window.SplitMergeStudioPro;
   const ViewportClass = window.SplitMergeViewport;
+  const Diagnostics = window.SplitMergeDiagnostics;
 
   /**
    * 7 Obsidian (Black + Accent) curated themes.
@@ -29,7 +30,7 @@
     { id: 'obsidian-mono', name: 'Preto + Prata', sub: 'Minimalista Puro', accent: '#f4f4f5', accent2: '#a1a1aa', themeColor: '#000000' },
   ];
 
-  const APP_VERSION = 'v4.0';
+  const APP_VERSION = 'v4.1.0';
   const ACTIVE_PROJECT_KEY = 'sm_active_project_id';
   const RESUME_GUARD_KEY = 'sm_resume_guard';
 
@@ -42,6 +43,8 @@
     loupeSize: 132,
     autoSaveHistory: true,
     mobileMaxEdge: 1440,
+    desktopMaxEdge: 2048,
+    computeBudgetMB: 192,
     settingsVersion: 4,
   };
 
@@ -52,234 +55,60 @@
   // ===========================================================================
   // Application State
   // ===========================================================================
-  const state = {
-    /** @type {'studio' | 'history' | 'settings'} */
-    activeView: 'studio',
-    /** @type {'all' | 'in_progress' | 'completed'} */
-    historyFilter: 'all',
-    /** @type {1 | 2 | 3 | 4 | 5 | 5.5 | 6} */
-    activeStep: 1,
-    showGuides: true,
-    targetDataFolder: '4',
-    step6Subtab: 'engine', // 'engine' | 'fine' | 'samples'
-    precisionCut: false,
-    /** @type {AppSettings} */
-    appSettings: { ...DEFAULT_SETTINGS },
-    currentProjectId: generateProjectId(),
-    currentProjectName: '',
-    currentProjectCreatedAt: Date.now(),
+  const state = window.SplitMergeProjectState.createState(DEFAULT_SETTINGS);
+  state.maskVersion1 = 0;
+  state.customMaskVersion2 = 0;
+  const editHistory = window.SplitMergeEditHistory.createHistory({ maxBytes: 24 * 1024 * 1024, maxEntries: 60 });
 
-    // --- Step 1: imagem1 (Cortar e isolar corpo + definir Corpo vs Face fixo) ---
-    /** @type {LoadedImage | null} */
-    img1: null,
-    /** @type {HTMLCanvasElement | null} */
-    img1Canvas: null,
-    /** @type {SelectionShape | null} */
-    selection1: null,
-    /** @type {{ selection: SelectionShape, rawMask: Uint8Array | null, faceIsOne: boolean } | null} */
-    prevSelection1: null,
-    /** @type {Uint8Array | null} */
-    rawMask1: null,
-    faceIsOne1: true,
-    /** @type {Uint8Array | null} */
-    faceMask1: null,
-    /** @type {Float32Array | null} */
-    edtFace1OutSq: null,
-    /** @type {Float32Array | null} */
-    edtFace1InSq: null,
-    /** @type {HTMLCanvasElement | null} */
-    corpo1Canvas: null,
-    /** @type {HTMLCanvasElement | null} */
-    face1Canvas: null,
-    /** @type {HTMLCanvasElement | null} */
-    mask1OverlayCanvas: null,
-    faceCentroid1: { x: 0, y: 0, count: 0 },
-    bodyCentroid1: { x: 0, y: 0, count: 0 },
-    /** @type {'split' | 'body' | 'face'} */
-    step1View: 'split',
-    /** @type {'cut' | 'pan' | 'brush-add' | 'brush-erase'} */
-    step1Tool: 'cut',
-    maskBrushSize: 28,
+  function maskEditMeta(key) {
+    if (key === 'rawMask1') return { exists: !!state.rawMask1, selection: state.selection1, faceIsOne: state.faceIsOne1, step: 1 };
+    if (key === 'customRawMask2') return { exists: !!state.customRawMask2, selection: state.customSelection2, faceIsOne: state.customFaceIsOne2, expandPx: state.customExtraExpandPx, step: 3 };
+    return { exists: !!state.restoreOrigMask, step: 5.5 };
+  }
 
-    // --- Step 2: imagem2 (Padding transparente + ajuste manual + isolar face) ---
-    /** @type {LoadedImage | null} */
-    img2: null,
-    matchImg2Density: true,
-    /** @type {any} */
-    img1DensityInfo: null,
-    /** @type {any} */
-    img2DensityResult: null,
-    /** @type {LayerTransform} */
-    img2Transform: { x: 0, y: 0, scale: 1, rotation: 0, flipX: false },
-    img2OnionOpacity: 0.35,
-    showAnatomicGuides: false,
-    flickerActive: false,
-    /** @type {{ eye1L: Point | null, eye1R: Point | null, eye2L: Point | null, eye2R: Point | null }} */
-    eyeCalib: { eye1L: null, eye1R: null, eye2L: null, eye2R: null },
-    /** @type {HTMLCanvasElement | null} */
-    img2AlignedCanvas: null,
-    /** @type {ReturnType<typeof Ops.computeFittedPlacement> | null} */
-    img2Placement: null,
-    /** @type {HTMLCanvasElement | null} */
-    face2Canvas: null,
-    /** @type {'align' | 'face' | 'split'} */
-    step2View: 'align',
+  function syncEditHistoryButtons() {
+    const status = editHistory.status();
+    for (const [id, count, label] of [['btnUndoEdit', status.undo, status.undoLabel], ['btnRedoEdit', status.redo, status.redoLabel]]) {
+      const button = document.getElementById(id);
+      if (button) { button.disabled = !count; button.setAttribute('aria-label', `${id === 'btnUndoEdit' ? 'Desfazer' : 'Refazer'} ${label}`); }
+    }
+    for (const id of ['btnDetUndoBrush', 'btnSbUndo1']) {
+      const undo = document.getElementById(id);
+      if (undo && status.undo) undo.disabled = false;
+    }
+  }
 
-    // --- Step 3: imagemMerge (Unir corpo + face & isolar face+bordas imprecisas / corpo sem bordas) ---
-    /** @type {HTMLCanvasElement | null} */
-    imgMergeCanvas: null,
-    /** @type {'expand' | 'custom'} */
-    mergeRegionMode: 'expand',
-    expandPx: 36,
-    /** @type {SelectionShape | null} */
-    customSelection2: null,
-    /** @type {{ selection: SelectionShape, rawMask: Uint8Array | null, faceIsOne: boolean } | null} */
-    prevCustomSelection2: null,
-    /** @type {Uint8Array | null} */
-    customRawMask2: null,
-    customFaceIsOne2: true,
-    customExtraExpandPx: 0,
-    /** @type {Float32Array | null} */
-    edtCustomOutSq: null,
-    /** @type {Float32Array | null} */
-    edtCustomInSq: null,
-    /** @type {Uint8Array | null} */
-    mergeFaceMask: null,
-    /** @type {Float32Array | null} */
-    edtMergeInsideSq: null,
-    /** @type {RectBox | null} */
-    mergeFaceBox: null,
-    exportCroppedMode: false,
-    /** @type {HTMLCanvasElement | null} */
-    faceImprecisaCanvas: null,
-    /** @type {HTMLCanvasElement | null} */
-    corpoSemBordasCanvas: null,
-    /** @type {HTMLCanvasElement | null} */
-    mergeOverlayCanvas: null,
-    mergeFaceCentroid: { x: 0, y: 0, count: 0 },
-    mergeBodyCentroid: { x: 0, y: 0, count: 0 },
-    /** @type {'split' | 'face-imp' | 'body-clean'} */
-    step3View: 'split',
-    /** @type {'cut' | 'pan' | 'brush-add' | 'brush-erase'} */
-    step3Tool: 'cut',
-
-    // --- Step 4: IA + (face + bordas imprecisas) = (face + bordas precisas) ---
-    /** @type {LoadedImage | null} */
-    imgRefined: null,
-    /** @type {'full' | 'cropbox'} */
-    refinedTargetMode: 'full',
-    /** @type {LayerTransform} */
-    refinedTransform: { x: 0, y: 0, scale: 1 },
-    refinedOnionOpacity: 0.32,
-    /** @type {HTMLCanvasElement | null} */
-    refinedAlignedCanvas: null,
-    /** @type {ReturnType<typeof Ops.computeFittedPlacement> | null} */
-    refinedPlacement: null,
-    /** @type {HTMLCanvasElement | null} */
-    facePrecisaCanvas: null,
-    /** @type {'align' | 'isolated'} */
-    step4View: 'align',
-
-    // --- Step 5: (face + bordas precisas) + (corpo sem bordas imprecisas) = imagemFinal ---
-    /** @type {FinalMergeOptions} */
-    finalMerge: {
-      mode: 'none',
-      radiusPx: 28,
-      colorMatchStrength: 0,
-      prioritizeSkin: true,
-      poissonReach: 0.75,
-      protectCoreFace: true,
-    },
-    /** @type {HTMLCanvasElement | null} */
-    imgFinalUnblendedCanvas: null,
-    /** @type {HTMLCanvasElement | null} */
-    imgFinalCanvas: null,
-    /** @type {'final' | 'compare-raw' | 'compare-merge' | 'compare-img1'} */
-    step5View: 'final',
-    compareRatio: 0.5,
-
-    // --- Step 5.5: Ajustar Detalhes (Grão, Nitidez, Luz 2D, Cast, Pincel Original) ---
-    /** @type {DetailPolishOptions} */
-    detailPolish: {
-      enabled: true,
-      grainStrength: 0,
-      sharpnessAdjust: 0,
-      relightStrength: 0,
-      relightBias: 0,
-      ambientCastStrength: 0,
-      featherPx: 16,
-    },
-    /** @type {any} */
-    detailMetrics: null,
-    /** @type {HTMLCanvasElement | null} */
-    imgDetailsCanvas: null,
-    /** @type {Uint8Array | null} */
-    restoreOrigMask: null,
-    /** @type {Uint8Array | null} */
-    prevRestoreOrigMask: null,
-    /** @type {'details' | 'compare-pre' | 'compare-img1'} */
-    step55View: 'details',
-    /** @type {'pan' | 'restore-add' | 'restore-erase'} */
-    step55Tool: 'pan',
-    restoreBrushSize: 32,
-    restoreBrushHardness: 0.45,
-
-    // --- Step 6: Pós-Processamento — Igualar Tom de Pele (Face × Corpo) ---
-    /** @type {SkinPostOptions} */
-    skinPost: {
-      enabled: true,
-      method: 'oklab_ot',
-      direction: 'face_to_body',
-      strength: 1.0,
-      lumaMatch: 0.88,
-      chromaMatch: 1.0,
-      maskSelectivity: 0.72,
-      protectFeatures: true,
-      seamEqualizePx: 36,
-      borderMatchStrength: 0.9,
-      borderMutualMeet: true,
-      tempOffset: 0,
-      tintOffset: 0,
-      lightOffset: 0,
-      satScale: 1.0,
-    },
-    /** @type {Point[]} */
-    skinSamplesFace: [],
-    /** @type {Point[]} */
-    skinSamplesBody: [],
-    /** @type {'pan' | 'sample-face' | 'sample-body'} */
-    step6Tool: 'pan',
-    /** @type {'post' | 'compare-pre' | 'compare-raw' | 'compare-img1' | 'skin-mask'} */
-    step6View: 'post',
-    /** @type {HTMLCanvasElement | null} */
-    imgPostCanvas: null,
-    /** @type {HTMLCanvasElement | null} */
-    skinMaskPreviewCanvas: null,
-    /** @type {HTMLCanvasElement | null} */
-    _step6PreviewCanvas: null,
-    /** @type {HTMLCanvasElement | null} */
-    _step6PreviewMaskCanvas: null,
-    /** @type {SkinDiagnostics | null} */
-    skinDiagnostics: null,
-
-    // --- Architecture (v4.0 Proxy + Worker + WebGL2) & Studio Pro UX ---
-    /** @type {'off' | 'heatmap' | 'zebra'} */
-    inspectMode: 'off',
-    /** @type {HTMLCanvasElement | null} */
-    _inspectOverlayCanvas: null,
-    _inspectOverlayKey: '',
-    /** @type {{ A: any, B: any, C: any }} */
-    studioSnapshots: { A: null, B: null, C: null },
-    /** @type {'A' | 'B' | 'C' | null} */
-    activeSnapshotSlot: null,
-    /** @type {string | null} */
-    activePresetId: null,
-    _restoreMaskVersion: 0,
-    /** @type {HTMLCanvasElement | null} */
-    _step5PreviewCanvas: null,
-    /** @type {HTMLCanvasElement | null} */
-    _step55PreviewCanvas: null,
-  };
+  function applyEditHistory(direction) {
+    if (!state.img1Canvas) return false;
+    const entry = editHistory[direction](item => {
+      if (item.width !== state.img1Canvas.width || item.height !== state.img1Canvas.height) return null;
+      if (!state[item.key]) state[item.key] = new Uint8Array(item.width * item.height);
+      return state[item.key];
+    });
+    if (!entry) return false;
+    if (!entry.meta.exists) state[entry.key] = null;
+    state.activeStep = entry.meta.step;
+    if (entry.key === 'rawMask1') {
+      state.selection1 = entry.meta.selection;
+      state.faceIsOne1 = entry.meta.faceIsOne;
+      state.maskVersion1++;
+      recomputeStep1Outputs(true);
+    } else if (entry.key === 'customRawMask2') {
+      state.customSelection2 = entry.meta.selection;
+      state.customFaceIsOne2 = entry.meta.faceIsOne;
+      state.customExtraExpandPx = entry.meta.expandPx ?? state.customExtraExpandPx;
+      state.mergeRegionMode = 'custom';
+      state.customMaskVersion2++;
+      state.edtCustomOutSq = state.edtCustomInSq = null;
+      recomputeStep3Outputs(false);
+    } else {
+      state._restoreMaskVersion++;
+      recomputeStep55Outputs(true, false);
+    }
+    syncAllUI();
+    scheduleAutoSaveProject();
+    return true;
+  }
 
   /** Cached ~460px Stage 5 interactive proxy inputs for 60fps mobile slider drags */
   let _step5PreviewCache = null;
@@ -334,24 +163,11 @@
   }
 
   /** Lazy recomputation dirty flags — avoids cascading expensive steps during live drags */
-  const dirtySteps = {
-    2: false,
-    3: false,
-    4: false,
-    5: false,
-    5.5: false,
-    6: false,
-    step3RebuildBase: true,
-  };
+  const pipeline = window.SplitMergeProjectState.createPipeline(Engine);
+  const dirtySteps = pipeline.dirty;
 
   function markDirtyFrom(startStep, rebuildMergeBase = true) {
-    const order = [2, 3, 4, 5, 5.5, 6];
-    for (const s of order) {
-      if (s >= startStep) dirtySteps[s] = true;
-    }
-    if (startStep <= 3 && rebuildMergeBase) {
-      dirtySteps.step3RebuildBase = true;
-    }
+    pipeline.invalidate(startStep, rebuildMergeBase);
   }
 
   /**
@@ -441,7 +257,7 @@
     const maxEdge =
       isLowMemMobile() && Number(state.appSettings.mobileMaxEdge) > 0
         ? Number(state.appSettings.mobileMaxEdge)
-        : 0;
+        : isLowMemMobile() ? 0 : Number(state.appSettings.desktopMaxEdge ?? 2048);
     return maxEdge > 0 ? { maxEdge } : {};
   }
 
@@ -1014,10 +830,29 @@
    * updates UI, and schedules disk checkpoint.
    * @param {1 | 2 | 3 | 4 | 5 | 6} stepNum
    */
-  function navigateToStep(stepNum) {
+  let navigationRevision = 0;
+  async function ensureStepComputedAsync(targetStep, revision = navigationRevision) {
+    if (targetStep < 5 || !Engine?.getEngineStatus().workerReady) {
+      ensureStepComputed(targetStep);
+      return true;
+    }
+    ensureStepComputed(4);
+    if (!state.imgRefined || !state.mergeFaceMask) return true;
+    if (dirtySteps[5] || !state.imgFinalCanvas) await commitStep5FullResAsync();
+    if (revision !== navigationRevision) return false;
+    if (targetStep >= 5.5 && (dirtySteps[5.5] || !state.imgDetailsCanvas)) await commitStep55FullResAsync();
+    if (revision !== navigationRevision) return false;
+    if (targetStep >= 6 && (dirtySteps[6] || !state.imgPostCanvas)) await commitStep6FullRes();
+    return revision === navigationRevision;
+  }
+
+  async function navigateToStep(stepNum) {
+    const revision = ++navigationRevision;
     if (state.activeView !== 'studio') setActiveView('studio');
     state.activeStep = stepNum;
-    ensureStepComputed(stepNum);
+    renderStepper();
+    await ensureStepComputedAsync(stepNum, revision);
+    if (revision !== navigationRevision) return;
     if (isLowMemMobile()) pruneMemoryForStep(stepNum);
     syncAllUI();
     scheduleAutoSaveProject(500);
@@ -1323,21 +1158,25 @@
   function ensureStep6PreviewCache() {
     const step6Src = state.imgDetailsCanvas || state.imgFinalCanvas;
     if (!step6Src || !state.img1Canvas || !state.mergeFaceMask) return null;
+    const proxyEdge = Engine?.getProxyMaxEdge?.(6, 420) || 420;
     if (
       _step6PreviewCache &&
+      _step6PreviewCache.proxyEdge === proxyEdge &&
       _step6PreviewCache.sourceFinalCanvas === step6Src &&
       _step6PreviewCache.mergeFaceMaskRef === state.mergeFaceMask
     ) {
       return _step6PreviewCache;
     }
+    const wasDragging = _step6DraggingPreview;
     releaseStep6PreviewCache();
+    _step6DraggingPreview = wasDragging;
 
     const W = step6Src.width;
     const H = step6Src.height;
     const maxDim = Math.max(W, H);
-    const scale = maxDim <= 460 ? 1 : 420 / maxDim;
-    const pw = Math.max(16, Math.round(W * scale));
-    const ph = Math.max(16, Math.round(H * scale));
+    const scale = Math.min(1, proxyEdge / maxDim);
+    const pw = Math.max(1, Math.round(W * scale));
+    const ph = Math.max(1, Math.round(H * scale));
 
     const makeSmall = (srcC) => {
       const c = Ops.createCanvas(pw, ph);
@@ -1372,6 +1211,7 @@
     const edtSmall = Geo.computeEDT2DSq(mergeMaskSmall, 0, pw, ph);
 
     _step6PreviewCache = {
+      proxyEdge,
       sourceFinalCanvas: step6Src,
       mergeFaceMaskRef: state.mergeFaceMask,
       scale,
@@ -1418,22 +1258,26 @@
     ) {
       return null;
     }
+    const proxyEdge = Engine?.getProxyMaxEdge?.(5, 460) || 460;
     if (
       _step5PreviewCache &&
+      _step5PreviewCache.proxyEdge === proxyEdge &&
       _step5PreviewCache.faceRef === state.facePrecisaCanvas &&
       _step5PreviewCache.bodyRef === state.corpoSemBordasCanvas &&
       _step5PreviewCache.maskRef === state.mergeFaceMask
     ) {
       return _step5PreviewCache;
     }
+    const wasDragging = _step5DraggingPreview;
     releaseStep5PreviewCache();
+    _step5DraggingPreview = wasDragging;
 
     const W = state.img1Canvas.width;
     const H = state.img1Canvas.height;
     const maxDim = Math.max(W, H);
-    const scale = maxDim <= 480 ? 1 : 460 / maxDim;
-    const pw = Math.max(16, Math.round(W * scale));
-    const ph = Math.max(16, Math.round(H * scale));
+    const scale = Math.min(1, proxyEdge / maxDim);
+    const pw = Math.max(1, Math.round(W * scale));
+    const ph = Math.max(1, Math.round(H * scale));
 
     const makeSmall = (srcC) => {
       const c = Ops.createCanvas(pw, ph);
@@ -1465,6 +1309,7 @@
       : null;
 
     _step5PreviewCache = {
+      proxyEdge,
       faceRef: state.facePrecisaCanvas,
       bodyRef: state.corpoSemBordasCanvas,
       maskRef: state.mergeFaceMask,
@@ -1484,6 +1329,15 @@
   }
 
   function runStep5FastPreview() {
+    const started = performance.now();
+    try { return runStep5PreviewImpl(); } finally {
+      const elapsed = performance.now() - started;
+      Diagnostics.record('preview.5', elapsed);
+      Engine?.recordPreviewTiming?.(5, elapsed);
+    }
+  }
+
+  function runStep5PreviewImpl() {
     const cache = ensureStep5PreviewCache();
     if (!cache) return;
     const fm = state.finalMerge;
@@ -1562,7 +1416,19 @@
     });
 
     if (!workerRes) return;
-    if (state.facePrecisaCanvas !== snapFace || state.corpoSemBordasCanvas !== snapBody) {
+    const inputsCurrent = state.facePrecisaCanvas === snapFace &&
+      state.corpoSemBordasCanvas === snapBody && state.img1Canvas === snapImg1 &&
+      state.mergeFaceMask === snapMask;
+    if (workerRes.failed) {
+      if (!inputsCurrent || !Engine.isStageCurrent(5, workerRes.seq)) return;
+      _step5DraggingPreview = false;
+      recomputeStep5Outputs(true);
+      syncViewportScene();
+      updateSidebarThumbnails();
+      scheduleAutoSaveProject(500);
+      return;
+    }
+    if (!inputsCurrent) {
       Ops.releaseCanvas(workerRes.canvas);
       return;
     }
@@ -1588,21 +1454,25 @@
    */
   function ensureStep55PreviewCache() {
     if (!state.imgFinalCanvas || !state.img1Canvas || !state.mergeFaceMask) return null;
+    const proxyEdge = Engine?.getProxyMaxEdge?.(5.5, 640) || 640;
     if (
       _step55PreviewCache &&
+      _step55PreviewCache.proxyEdge === proxyEdge &&
       _step55PreviewCache.finalRef === state.imgFinalCanvas &&
       _step55PreviewCache.maskRef === state.mergeFaceMask
     ) {
       return _step55PreviewCache;
     }
+    const wasDragging = _step55DraggingPreview;
     releaseStep55PreviewCache();
+    _step55DraggingPreview = wasDragging;
 
     const W = state.imgFinalCanvas.width;
     const H = state.imgFinalCanvas.height;
     const maxDim = Math.max(W, H);
-    const scale = maxDim <= 640 ? 1 : 640 / maxDim;
-    const pw = Math.max(16, Math.round(W * scale));
-    const ph = Math.max(16, Math.round(H * scale));
+    const scale = Math.min(1, proxyEdge / maxDim);
+    const pw = Math.max(1, Math.round(W * scale));
+    const ph = Math.max(1, Math.round(H * scale));
 
     const makeSmall = (srcC) => {
       const c = Ops.createCanvas(pw, ph);
@@ -1626,6 +1496,7 @@
       : null;
 
     _step55PreviewCache = {
+      proxyEdge,
       finalRef: state.imgFinalCanvas,
       maskRef: state.mergeFaceMask,
       scale,
@@ -1643,6 +1514,15 @@
   }
 
   function runStep55FastPreview() {
+    const started = performance.now();
+    try { return runStep55PreviewImpl(); } finally {
+      const elapsed = performance.now() - started;
+      Diagnostics.record('preview.5.5', elapsed);
+      Engine?.recordPreviewTiming?.(5.5, elapsed);
+    }
+  }
+
+  function runStep55PreviewImpl() {
     const cache = ensureStep55PreviewCache();
     if (!cache || !DetailPolish) return;
 
@@ -1723,6 +1603,7 @@
     const snapImg1 = state.img1Canvas;
     const snapMask = state.mergeFaceMask;
     const snapOpts = { ...state.detailPolish };
+    const snapRestoreVersion = state._restoreMaskVersion;
 
     if (!state.detailMetrics && DetailPolish) {
       if (!state.edtMergeInsideSq) {
@@ -1741,13 +1622,26 @@
       origImg1Canvas: snapImg1,
       mergeFaceMask: snapMask,
       restoreOrigMask: state.restoreOrigMask,
+      restoreMaskVersion: state._restoreMaskVersion,
       mergeBox: state.mergeFaceBox,
       options: snapOpts,
       metrics: state.detailMetrics,
     });
 
     if (!workerRes) return;
-    if (state.imgFinalCanvas !== snapFinal || state.mergeFaceMask !== snapMask) {
+    const inputsCurrent = state.imgFinalCanvas === snapFinal && state.img1Canvas === snapImg1 &&
+      state.mergeFaceMask === snapMask && state._restoreMaskVersion === snapRestoreVersion;
+    if (workerRes.failed) {
+      if (!inputsCurrent || !Engine.isStageCurrent(5.5, workerRes.seq)) return;
+      _step55DraggingPreview = false;
+      recomputeStep55Outputs(true, false);
+      syncViewportScene();
+      updateSidebarLiveValues();
+      updateSidebarThumbnails();
+      scheduleAutoSaveProject(500);
+      return;
+    }
+    if (!inputsCurrent) {
       Ops.releaseCanvas(workerRes.canvas);
       return;
     }
@@ -1807,7 +1701,19 @@
 
     if (!workerRes) return;
     const latestSrc = state.imgDetailsCanvas || state.imgFinalCanvas;
-    if (latestSrc !== snapSrc || state.mergeFaceMask !== snapMask) {
+    const inputsCurrent = latestSrc === snapSrc && state.img1Canvas === snapImg1 &&
+      state.mergeFaceMask === snapMask;
+    if (workerRes.failed) {
+      if (!inputsCurrent || !Engine.isStageCurrent(6, workerRes.seq)) return;
+      _step6DraggingPreview = false;
+      recomputeStep6Outputs();
+      syncViewportScene();
+      updateSidebarLiveValues();
+      updateSidebarThumbnails();
+      scheduleAutoSaveProject(600);
+      return;
+    }
+    if (!inputsCurrent) {
       Ops.releaseCanvas(workerRes.canvas);
       if (workerRes.maskPreviewCanvas) Ops.releaseCanvas(workerRes.maskPreviewCanvas);
       return;
@@ -1832,6 +1738,15 @@
    * Executes fast ~420px Stage 6 preview during active slider dragging (~8ms per frame).
    */
   function runStep6FastPreview() {
+    const started = performance.now();
+    try { return runStep6PreviewImpl(); } finally {
+      const elapsed = performance.now() - started;
+      Diagnostics.record('preview.6', elapsed);
+      Engine?.recordPreviewTiming?.(6, elapsed);
+    }
+  }
+
+  function runStep6PreviewImpl() {
     const cache = ensureStep6PreviewCache();
     if (!cache) return;
     const s = cache.scale;
@@ -2040,6 +1955,8 @@
    * Releases inactive intermediate GPU canvases to keep continuous sessions light on RAM/VRAM.
    */
   function freeInactiveMemory() {
+    Engine?.clearComputeCache?.();
+    window.SplitMergeFaceSeg?.releaseResources?.();
     return pruneMemoryForStep(state.activeStep);
   }
 
@@ -2077,6 +1994,9 @@
     if (!state.img1Canvas) return;
     const W = state.img1Canvas.width;
     const H = state.img1Canvas.height;
+    const key = state.activeStep === 1 ? 'rawMask1' : 'customRawMask2';
+    const beforeMask = state[key];
+    const beforeMeta = maskEditMeta(key);
 
     if (state.activeStep === 1) {
       if (state.selection1) {
@@ -2089,6 +2009,8 @@
       state.selection1 = sel;
       state.rawMask1 = Geo.rasterizePolygonMask(sel.polygon, W, H);
       state.faceIsOne1 = Geo.guessFaceIsOne(state.rawMask1, W, H);
+      state.maskVersion1++;
+      editHistory.record(key, beforeMask, state[key], W, H, beforeMeta, maskEditMeta(key), 'Corte do rosto');
       state.step1View = 'split';
       recomputeStep1Outputs(true);
       syncAllUI();
@@ -2111,6 +2033,8 @@
       state.customFaceIsOne2 = state.faceMask1
         ? Geo.matchMaskSideToReference(state.customRawMask2, state.faceMask1)
         : Geo.guessFaceIsOne(state.customRawMask2, W, H);
+      state.customMaskVersion2++;
+      editHistory.record(key, beforeMask, state[key], W, H, beforeMeta, maskEditMeta(key), 'Região de correção');
       const normCustom = new Uint8Array(W * H);
       const want = state.customFaceIsOne2 ? 1 : 0;
       for (let i = 0; i < normCustom.length; i++) {
@@ -2198,17 +2122,13 @@
     _brushDirty = false;
 
     if (state.activeStep === 1 && (state.step1Tool === 'brush-add' || state.step1Tool === 'brush-erase')) {
+      const beforeMeta = maskEditMeta('rawMask1');
       if (!state.rawMask1) {
         state.rawMask1 = new Uint8Array(W * H);
         state.faceIsOne1 = true;
         state.selection1 = { type: 'auto-face', polygon: [], cutPath: [] };
-      } else {
-        state.prevSelection1 = {
-          selection: state.selection1,
-          rawMask: new Uint8Array(state.rawMask1),
-          faceIsOne: state.faceIsOne1,
-        };
       }
+      editHistory.begin('rawMask1', state.rawMask1, W, H, beforeMeta, 'Pincel da seleção');
       if (!state.mask1OverlayCanvas) {
         setStateCanvas('mask1OverlayCanvas', Ops.createCanvas(W, H));
       }
@@ -2221,13 +2141,8 @@
         state.customRawMask2 = state.faceMask1 ? new Uint8Array(state.faceMask1) : new Uint8Array(W * H);
         state.customFaceIsOne2 = true;
         state.customSelection2 = { type: 'auto-face', polygon: [], cutPath: [] };
-      } else {
-        state.prevCustomSelection2 = {
-          selection: state.customSelection2,
-          rawMask: new Uint8Array(state.customRawMask2),
-          faceIsOne: state.customFaceIsOne2,
-        };
       }
+      editHistory.begin('customRawMask2', state.customRawMask2, W, H, maskEditMeta('customRawMask2'), 'Pincel das bordas');
       if (!state.mergeOverlayCanvas) {
         setStateCanvas('mergeOverlayCanvas', Ops.createCanvas(W, H));
       }
@@ -2235,10 +2150,11 @@
       state.activeStep === 5.5 &&
       (state.step55Tool === 'restore-add' || state.step55Tool === 'restore-erase')
     ) {
+      const beforeMeta = maskEditMeta('restoreOrigMask');
       if (!state.restoreOrigMask || state.restoreOrigMask.length !== W * H) {
         state.restoreOrigMask = new Uint8Array(W * H);
       }
-      state.prevRestoreOrigMask = new Uint8Array(state.restoreOrigMask);
+      editHistory.begin('restoreOrigMask', state.restoreOrigMask, W, H, beforeMeta, 'Restaurar original');
     }
   }
 
@@ -2246,6 +2162,9 @@
     if (!state.img1Canvas || !DetailPolish) return;
     const W = state.img1Canvas.width;
     const H = state.img1Canvas.height;
+    const radius = (state.activeStep === 5.5 ? state.restoreBrushSize : state.maskBrushSize) + 2;
+    editHistory.capture(Math.min(p0.x, p1.x) - radius, Math.min(p0.y, p1.y) - radius,
+      Math.max(p0.x, p1.x) + radius, Math.max(p0.y, p1.y) + radius);
 
     if (state.activeStep === 1 && state.rawMask1 && (state.step1Tool === 'brush-add' || state.step1Tool === 'brush-erase')) {
       const addFace = state.step1Tool === 'brush-add';
@@ -2315,15 +2234,21 @@
   function handleViewportBrushEnd() {
     if (!_brushDirty) return;
     _brushDirty = false;
+    if (_brushPatchRaf) { cancelAnimationFrame(_brushPatchRaf); _brushPatchRaf = 0; }
+    _step55DraggingPreview = false;
     if (!state.img1Canvas) return;
     const W = state.img1Canvas.width;
     const H = state.img1Canvas.height;
 
     if (state.activeStep === 1 && state.rawMask1) {
+      state.maskVersion1++;
+      editHistory.commit(maskEditMeta('rawMask1'));
       recomputeStep1Outputs(true);
       syncAllUI();
       scheduleAutoSaveProject(500);
     } else if (state.activeStep === 3 && state.customRawMask2) {
+      state.customMaskVersion2++;
+      editHistory.commit(maskEditMeta('customRawMask2'));
       const normCustom = new Uint8Array(W * H);
       const want = state.customFaceIsOne2 ? 1 : 0;
       for (let i = 0; i < normCustom.length; i++) {
@@ -2335,6 +2260,7 @@
       syncAllUI();
       scheduleAutoSaveProject(500);
     } else if (state.activeStep === 5.5) {
+      editHistory.commit(maskEditMeta('restoreOrigMask'));
       recomputeStep55Outputs(true, false);
       syncAllUI();
       scheduleAutoSaveProject(500);
@@ -2346,6 +2272,7 @@
       renderStageToolbar();
       return;
     }
+    if (applyEditHistory('undo')) return;
     if (state.activeStep === 1 && state.prevSelection1) {
       const snap = state.prevSelection1;
       state.prevSelection1 = null;
@@ -2381,6 +2308,7 @@
       state._restoreMaskVersion++;
       recomputeStep55Outputs(true, false);
       syncAllUI();
+      scheduleAutoSaveProject();
       showToast('Pincelada anterior desfeita.');
     } else {
       showToast('Nada para desfazer no momento.');
@@ -2394,6 +2322,7 @@
     }
     const W = state.img1Canvas.width;
     const H = state.img1Canvas.height;
+    const beforeMask = state.rawMask1, beforeMeta = maskEditMeta('rawMask1');
 
     state.prevSelection1 = {
       selection: state.selection1,
@@ -2437,6 +2366,8 @@
       state.rawMask1 = Geo.smoothBinaryMask(state.rawMask1, W, H, 4);
     }
 
+    editHistory.record('rawMask1', beforeMask, state.rawMask1, W, H, beforeMeta, maskEditMeta('rawMask1'), 'Suavizar seleção');
+    state.maskVersion1++;
     recomputeStep1Outputs(true);
     syncAllUI();
     scheduleAutoSaveProject();
@@ -2502,7 +2433,10 @@
 
   function flipCorpoAndFaceRole() {
     if (!state.rawMask1) return;
+    const beforeMeta = maskEditMeta('rawMask1');
     state.faceIsOne1 = !state.faceIsOne1;
+    editHistory.record('rawMask1', state.rawMask1, state.rawMask1, state.img1Canvas.width, state.img1Canvas.height,
+      beforeMeta, maskEditMeta('rawMask1'), 'Inverter Face e Corpo');
     recomputeStep1Outputs(true);
     syncAllUI();
     scheduleAutoSaveProject();
@@ -2511,9 +2445,12 @@
 
   function flipCustomMergeRole() {
     if (!state.customRawMask2 || !state.img1Canvas) return;
+    const beforeMeta = maskEditMeta('customRawMask2');
     state.customFaceIsOne2 = !state.customFaceIsOne2;
     const W = state.img1Canvas.width;
     const H = state.img1Canvas.height;
+    editHistory.record('customRawMask2', state.customRawMask2, state.customRawMask2, W, H,
+      beforeMeta, maskEditMeta('customRawMask2'), 'Inverter região');
     const normCustom = new Uint8Array(W * H);
     const want = state.customFaceIsOne2 ? 1 : 0;
     for (let i = 0; i < normCustom.length; i++) {
@@ -2544,6 +2481,7 @@
    */
   function applyLoadedImage(loaded, targetSlot) {
     if (targetSlot === 1) {
+      editHistory.clear();
       const dimChanged =
         !state.img1 || state.img1.width !== loaded.width || state.img1.height !== loaded.height;
       state.img1 = loaded;
@@ -2564,6 +2502,9 @@
         state.customSelection2 = null;
         state.prevCustomSelection2 = null;
         state.customRawMask2 = null;
+        state.restoreOrigMask = null;
+        state.prevRestoreOrigMask = null;
+        state._restoreMaskVersion++;
       }
       viewport.setDocumentSize(loaded.width, loaded.height, true);
       recomputeStep1Outputs(true);
@@ -2573,7 +2514,7 @@
       scheduleAutoSaveProject(500);
       showToast(
         loaded._wasDownscaled
-          ? `imagem1 otimizada (${loaded._origWidth}×${loaded._origHeight} → ${loaded.width}×${loaded.height} px) para evitar travamento no mobile.`
+          ? `Edição em ${loaded.width}×${loaded.height} px. Original ${loaded._origWidth}×${loaded._origHeight} preservado para exportação.`
           : `imagem1 carregada (${loaded.width} × ${loaded.height} px).`
       );
     } else if (targetSlot === 2) {
@@ -2599,7 +2540,7 @@
         0.004;
       showToast(
         loaded._wasDownscaled
-          ? `imagem2 otimizada (${loaded._origWidth}×${loaded._origHeight} → ${loaded.width}×${loaded.height} px) no mobile!`
+          ? `imagem2 em ${loaded.width}×${loaded.height} px para editar. Original preservado.`
           : sameRatio
           ? `imagem2 carregada (${loaded.width} × ${loaded.height} px) — mesma proporção!`
           : `imagem2 carregada (${loaded.width} × ${loaded.height} px) — centralizada com padding transparente!`
@@ -2764,12 +2705,12 @@
     return state._inspectOverlayCanvas;
   }
 
-  function applyStudioPreset(presetId) {
+  async function applyStudioPreset(presetId) {
     if (!StudioPro) return;
     const preset = StudioPro.STUDIO_PRESETS.find((p) => p.id === presetId);
     if (!preset) return;
     if (!state.imgFinalCanvas && state.img1Canvas && state.imgRefined && state.mergeFaceMask) {
-      ensureStepComputed(5);
+      await ensureStepComputedAsync(5);
     }
     state.detailPolish = { ...state.detailPolish, ...preset.detailPolish };
     state.skinPost = { ...state.skinPost, ...preset.skinPost };
@@ -2777,10 +2718,9 @@
     state.activeSnapshotSlot = null;
 
     if (state.imgFinalCanvas) {
-      recomputeStep55Outputs(true, true);
-      if (state.activeStep === 6 || state.imgPostCanvas) {
-        recomputeStep6Outputs();
-      }
+      state.detailMetrics = null;
+      markDirtyFrom(5.5);
+      await ensureStepComputedAsync(Math.max(5.5, state.activeStep));
     }
     syncAllUI();
     scheduleAutoSaveProject(500);
@@ -2800,7 +2740,7 @@
     showToast(`📸 Snapshot ${slot} salvo!`);
   }
 
-  function loadStudioSnapshot(slot) {
+  async function loadStudioSnapshot(slot) {
     const snap = state.studioSnapshots[slot];
     if (!snap) return;
     const mergeChanged =
@@ -2812,11 +2752,8 @@
     state.activeSnapshotSlot = slot;
 
     if (state.img1Canvas && state.imgRefined && state.mergeFaceMask) {
-      if (mergeChanged || !state.imgFinalCanvas) {
-        recomputeStep5Outputs(true);
-      }
-      recomputeStep55Outputs(true, false);
-      recomputeStep6Outputs();
+      markDirtyFrom(mergeChanged || !state.imgFinalCanvas ? 5 : 5.5);
+      await ensureStepComputedAsync(Math.max(5.5, state.activeStep));
     }
     syncAllUI();
     scheduleAutoSaveProject(400);
@@ -3390,27 +3327,30 @@
       { id: 6, num: '6', label: 'Pós • Pele', done: !!(state.skinPost.enabled && (state.imgPostCanvas || (state.imgRefined && state.mergeFaceMask))) },
     ];
 
-    stepperNav.innerHTML = '';
     /** @type {HTMLButtonElement | null} */
     let activeBtn = null;
     steps.forEach((s, idx) => {
-      const btn = document.createElement('button');
+      let btn = stepperNav.querySelector(`[data-step="${s.id}"]`);
+      const isNew = !btn;
+      if (!btn) btn = document.createElement('button');
       const isActive = state.activeStep === s.id;
       btn.className = `step-btn${isActive ? ' active' : ''}${s.done ? ' done' : ''}`;
       btn.dataset.step = String(s.id);
-      btn.innerHTML = `<span class="step-num">${s.done && !isActive ? '✓' : s.num}</span><span>${s.label}</span>`;
+      const labelHtml = `<span class="step-num">${s.done && !isActive ? '✓' : s.num}</span><span>${s.label}</span>`;
+      if (btn.innerHTML !== labelHtml) btn.innerHTML = labelHtml;
+      if (isActive) btn.setAttribute('aria-current', 'step'); else btn.removeAttribute('aria-current');
       if (isActive) {
         activeBtn = btn;
         if (sheetStepLabel) {
           sheetStepLabel.textContent = `${s.num}. ${s.label}`;
         }
       }
-      btn.addEventListener('click', () => {
-        navigateToStep(s.id);
-      });
-      stepperNav.appendChild(btn);
+      if (isNew) {
+        btn.addEventListener('click', () => { navigateToStep(s.id); });
+        stepperNav.appendChild(btn);
+      }
 
-      if (idx < steps.length - 1) {
+      if (isNew && idx < steps.length - 1) {
         const arrow = document.createElement('span');
         arrow.className = 'step-arrow';
         arrow.textContent = '›';
@@ -3898,6 +3838,7 @@
 
     updateSidebarThumbnails();
     updateSidebarLiveValues();
+    sidebarContent.dataset.step = String(state.activeStep);
   }
 
   function renderSidebarStep1() {
@@ -4052,6 +3993,7 @@
     document.getElementById('btnAutoSelectFace')?.addEventListener('click', openAutoSelectModal);
     document.getElementById('sbFlipRole1')?.addEventListener('click', flipCorpoAndFaceRole);
     document.getElementById('sbClearCut1')?.addEventListener('click', () => {
+      const beforeMask = state.rawMask1, beforeMeta = maskEditMeta('rawMask1');
       if (state.selection1) {
         state.prevSelection1 = {
           selection: state.selection1,
@@ -4062,6 +4004,9 @@
       viewport.cancelActiveStroke();
       state.selection1 = null;
       state.rawMask1 = null;
+      editHistory.record('rawMask1', beforeMask, null, state.img1Canvas.width, state.img1Canvas.height,
+        beforeMeta, maskEditMeta('rawMask1'), 'Limpar seleção');
+      state.maskVersion1++;
       recomputeStep1Outputs(true);
       syncAllUI();
       scheduleAutoSaveProject();
@@ -4750,11 +4695,17 @@
 
     document.getElementById('btnFlipCustom2')?.addEventListener('click', flipCustomMergeRole);
     document.getElementById('btnClearCustom2')?.addEventListener('click', () => {
+      const beforeMask = state.customRawMask2, beforeMeta = maskEditMeta('customRawMask2');
       state.customSelection2 = null;
       state.customRawMask2 = null;
       state.customExtraExpandPx = 0;
+      editHistory.record('customRawMask2', beforeMask, null, state.img1Canvas.width, state.img1Canvas.height,
+        beforeMeta, maskEditMeta('customRawMask2'), 'Limpar região');
+      state.customMaskVersion2++;
+      state.edtCustomOutSq = state.edtCustomInSq = null;
       recomputeStep3Outputs(false);
       syncAllUI();
+      scheduleAutoSaveProject();
     });
 
     const rngCustomExtra = /** @type {HTMLInputElement | null} */ (
@@ -5062,6 +5013,7 @@
 
   let _step5RafPending = false;
   function scheduleStep5LiveUpdate() {
+    if (Engine) Engine.bumpStageSeq(5);
     _step5DraggingPreview = true;
     updateSidebarLiveValues();
     clearTimeout(_step5CommitTimer);
@@ -5319,6 +5271,7 @@
 
   let _step55Raf = 0;
   function scheduleStep55Update() {
+    if (Engine) Engine.bumpStageSeq(5.5);
     _step55DraggingPreview = true;
     updateSidebarLiveValues();
     clearTimeout(_step55CommitTimer);
@@ -5472,6 +5425,7 @@
     });
 
     document.getElementById('btnResetDetails')?.addEventListener('click', () => {
+      const beforeMask = state.restoreOrigMask, beforeMeta = maskEditMeta('restoreOrigMask');
       state.detailPolish = {
         enabled: true,
         grainStrength: 0,
@@ -5483,8 +5437,12 @@
       };
       state.restoreOrigMask = null;
       state.prevRestoreOrigMask = null;
+      editHistory.record('restoreOrigMask', beforeMask, null, state.img1Canvas.width, state.img1Canvas.height,
+        beforeMeta, maskEditMeta('restoreOrigMask'), 'Limpar restauro');
+      state._restoreMaskVersion++;
       recomputeStep55Outputs(true, false);
       syncAllUI();
+      scheduleAutoSaveProject();
     });
 
     const bindRange55 = (id, assignFn) => {
@@ -5523,11 +5481,15 @@
 
     document.getElementById('btnDetUndoBrush')?.addEventListener('click', undoCutAction);
     document.getElementById('btnDetClearBrush')?.addEventListener('click', () => {
-      state.prevRestoreOrigMask = state.restoreOrigMask ? new Uint8Array(state.restoreOrigMask) : null;
+      const before = state.restoreOrigMask;
+      const beforeMeta = maskEditMeta('restoreOrigMask');
       state.restoreOrigMask = null;
+      editHistory.record('restoreOrigMask', before, null, state.img1Canvas.width, state.img1Canvas.height,
+        beforeMeta, maskEditMeta('restoreOrigMask'), 'Limpar restauro');
       state._restoreMaskVersion++;
       recomputeStep55Outputs(true, false);
       syncAllUI();
+      scheduleAutoSaveProject();
     });
 
     document.getElementById('sbNextTo6')?.addEventListener('click', () => {
@@ -5538,6 +5500,7 @@
   let _step6RafPending = false;
 
   function scheduleStep6LiveUpdate() {
+    if (Engine) Engine.bumpStageSeq(6);
     _step6DraggingPreview = true;
     updateSidebarLiveValues();
     clearTimeout(_step6CommitTimer);
@@ -6418,6 +6381,7 @@
       return;
     }
 
+    const beforeMask = state.rawMask1, beforeMeta = maskEditMeta('rawMask1');
     state.rawMask1 = mask;
     state.faceIsOne1 = true; // Face = 1, Complement = 0 (Corpo)
     state.selection1 = {
@@ -6426,9 +6390,13 @@
       cutPath: [],
     };
     state.step1View = 'split';
+    editHistory.record('rawMask1', beforeMask, state.rawMask1, state.img1Canvas.width, state.img1Canvas.height,
+      beforeMeta, maskEditMeta('rawMask1'), 'Seleção por imagem isolada');
+    state.maskVersion1++;
     recomputeStep1Outputs(true);
     closeAutoSelectModal();
     syncAllUI();
+    scheduleAutoSaveProject();
     showToast(
       `✨ Auto seleção concluída! Rosto isolado (${facePixelCount.toLocaleString()} px) e Corpo (${bodyPixelCount.toLocaleString()} px).`
     );
@@ -7007,6 +6975,7 @@
       };
     }
 
+    const beforeMask = state.rawMask1, beforeMeta = maskEditMeta('rawMask1');
     state.rawMask1 = res.mask;
     state.faceIsOne1 = true;
     state.selection1 = {
@@ -7015,6 +6984,9 @@
       cutPath: [],
     };
     state.step1View = 'split';
+    editHistory.record('rawMask1', beforeMask, state.rawMask1, state.img1Canvas.width, state.img1Canvas.height,
+      beforeMeta, maskEditMeta('rawMask1'), 'Seleção automática');
+    state.maskVersion1++;
     recomputeStep1Outputs(true);
 
     const modeName =
@@ -7586,7 +7558,8 @@
 
     if (poseBanner) {
       poseBanner.className = `fd-summary-line lm-pose-${res.compatibility}`;
-      poseBanner.textContent = res.compatMessage;
+      poseBanner.textContent = res.compatMessage + (Number.isFinite(res.fitErrorPx)
+        ? ` · Concordância geométrica ${Math.round(res.fitConfidence * 100)}% · erro ${res.fitErrorPx.toFixed(1)} px. Confira o encaixe; ajuste pelos olhos se necessário.` : '');
     }
     if (btnSuggest) {
       btnSuggest.style.display = res.suggestFlipX ? '' : 'none';
@@ -8078,7 +8051,7 @@
     }
     const tmp =
       loaded.img instanceof HTMLCanvasElement ? loaded.img : Ops.sourceToCanvas(loaded.img);
-    const encodeType = loaded.img instanceof HTMLCanvasElement ? 'image/png' : 'image/jpeg';
+    const encodeType = 'image/png';
     const bytes = await Storage.canvasToStoredBytes(tmp, encodeType, 0.93);
     if (tmp !== loaded.img) {
       Ops.releaseCanvas(tmp);
@@ -8087,60 +8060,78 @@
     return bytes;
   }
 
-  /**
-   * Encodes binary mask Uint8Array to compact lossless PNG bytes `{ data: ArrayBuffer, type }`.
-   * @param {Uint8Array} mask
-   * @param {number} w
-   * @param {number} h
-   */
-  async function maskToStoredBytes(mask, w, h) {
-    if (!Storage || !mask) return null;
-    const c = Ops.createCanvas(w, h);
-    const ctx = c.getContext('2d');
-    if (!ctx) {
-      Ops.releaseCanvas(c);
-      return null;
+  function attachOriginalBytes(loaded, bytes, size) {
+    loaded._originalBytes = bytes || loaded._diskBytes;
+    loaded._origWidth = size?.width || loaded.width;
+    loaded._origHeight = size?.height || loaded.height;
+    loaded._wasDownscaled = loaded._origWidth !== loaded.width || loaded._origHeight !== loaded.height;
+  }
+
+  /** Reads exact masks, including the binary PNG format used by older projects. */
+  async function loadStoredMask(record, legacyEntry, w, h) {
+    if (record) return Storage.decodeMask(record, w, h);
+    const blob = Storage.storedToBlob(legacyEntry, 'image/png');
+    if (!blob || !blob.size) return null;
+    const loaded = await Ops.loadImageFromBlob(blob, 'mask.png');
+    if (loaded.width !== w || loaded.height !== h) {
+      throw new Error('Máscara salva incompatível com as dimensões da imagem.');
     }
-    const imgData = ctx.createImageData(w, h);
-    const d = imgData.data;
-    for (let i = 0; i < mask.length; i++) {
-      const v = mask[i] ? 255 : 0;
-      const p4 = i * 4;
-      d[p4] = v;
-      d[p4 + 1] = v;
-      d[p4 + 2] = v;
-      d[p4 + 3] = 255;
+    const canvas = Ops.sourceToCanvas(loaded.img);
+    try {
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('Não foi possível ler a máscara salva.');
+      const pixels = ctx.getImageData(0, 0, w, h).data;
+      const mask = new Uint8Array(w * h);
+      for (let i = 0; i < mask.length; i++) mask[i] = pixels[i * 4] >= 128 ? 1 : 0;
+      return mask;
+    } finally {
+      Ops.releaseCanvas(canvas);
     }
-    ctx.putImageData(imgData, 0, 0);
-    const bytes = await Storage.canvasToStoredBytes(c, 'image/png');
-    Ops.releaseCanvas(c);
-    return bytes;
   }
 
   let _autoSaveTimer = 0;
   let _saveInFlight = false;
   let _savePending = false;
   let _savePendingSilent = true;
+  let _saveCompletion = Promise.resolve(true);
+  let _projectOpening = false;
+  let _projectLoading = false;
 
   function scheduleAutoSaveProject(delayMs = 500) {
-    if (!state.appSettings.autoSaveHistory || !state.img1Canvas || !Storage) return;
+    if (_projectLoading || !state.appSettings.autoSaveHistory || !state.img1Canvas || !Storage) return;
     clearTimeout(_autoSaveTimer);
     _autoSaveTimer = window.setTimeout(() => {
       saveCurrentProjectToDisk(true).catch(() => {});
     }, Math.max(0, delayMs));
   }
 
-  async function saveCurrentProjectToDisk(silent = true) {
+  function saveCurrentProjectToDisk(silent = true) {
+    if (_projectLoading) return Promise.resolve(false);
+    _savePending = true;
+    _savePendingSilent = _savePendingSilent && silent;
+    if (_saveInFlight) return _saveCompletion;
+    _saveInFlight = true;
+    _saveCompletion = (async () => {
+      let result = false;
+      try {
+        do {
+          const nextSilent = _savePendingSilent;
+          _savePending = false;
+          _savePendingSilent = true;
+          result = await persistProjectSnapshot(nextSilent);
+        } while (_savePending);
+        return result;
+      } finally { _saveInFlight = false; }
+    })();
+    return _saveCompletion;
+  }
+
+  async function persistProjectSnapshot(silent = true) {
     if (!Storage || !state.img1Canvas || !state.img1) {
       if (!silent) showToast('Importe pelo menos a imagem1 antes de salvar no histórico.', true);
       return false;
     }
-    if (_saveInFlight) {
-      _savePending = true;
-      _savePendingSilent = _savePendingSilent && silent;
-      return true;
-    }
-    _saveInFlight = true;
+    const started = performance.now();
     try {
       const isCompleted = !!(
         state.imgPostCanvas ||
@@ -8149,34 +8140,33 @@
       );
       const status = isCompleted ? 'completed' : 'in_progress';
 
+      // Do not export a stale downstream result after changing an earlier stage.
+      const finalTarget =
+        (!dirtySteps[6] && !_step5DraggingPreview && !_step55DraggingPreview && !_step6DraggingPreview && state.imgPostCanvas) ||
+        (!dirtySteps[5.5] && !_step5DraggingPreview && !_step55DraggingPreview && state.imgDetailsCanvas) ||
+        (!dirtySteps[5] && !_step5DraggingPreview && state.imgFinalCanvas) || null;
       const thumbSrc =
-        state.imgPostCanvas ||
-        state.imgDetailsCanvas ||
-        state.imgFinalCanvas ||
-        state.imgMergeCanvas ||
+        finalTarget ||
+        (!dirtySteps[3] && state.imgMergeCanvas) ||
         state.face1Canvas ||
         state.img1Canvas;
 
-      // Sequential encoding keeps mobile peak RAM tiny (never hold 2 temp canvases at once)
-      const thumbBytes = await Storage.createThumbnailStoredBytes(thumbSrc, 320);
-      const img1Bytes = await loadedToStoredBytesCached(state.img1);
-      const img2Bytes = state.img2 ? await loadedToStoredBytesCached(state.img2) : null;
-      const imgRefinedBytes = state.imgRefined
-        ? await loadedToStoredBytesCached(state.imgRefined)
-        : null;
-      const finalTarget = state.imgPostCanvas || state.imgDetailsCanvas || state.imgFinalCanvas;
-      const finalBytes =
-        finalTarget && !(silent && isLowMemMobile())
-          ? await Storage.canvasToStoredBytes(
-              finalTarget,
-              isLowMemMobile() ? 'image/jpeg' : 'image/png',
-              0.9
-            )
-          : null;
-      const mask1Bytes =
+      // Capture authoritative inputs before the first await. Editing can continue during encoding.
+      const source1 = state.img1;
+      const source2 = state.img2;
+      const sourceRefined = state.imgRefined;
+      const savedRevision = pipeline.revision;
+      const width = state.img1Canvas.width;
+      const height = state.img1Canvas.height;
+      const mask1Data =
         state.selection1 && state.selection1.type === 'auto-face' && state.rawMask1
-          ? await maskToStoredBytes(state.rawMask1, state.img1Canvas.width, state.img1Canvas.height)
+          ? Storage.encodeMask(state.rawMask1, width, height, state.maskVersion1)
           : null;
+      const customMask2Data =
+        state.customSelection2 && state.customSelection2.type === 'auto-face' && state.customRawMask2
+          ? Storage.encodeMask(state.customRawMask2, width, height, state.customMaskVersion2)
+          : null;
+      const restoreMaskData = Storage.encodeMask(state.restoreOrigMask, width, height, state._restoreMaskVersion);
 
       const metaRecord = {
         id: state.currentProjectId,
@@ -8190,9 +8180,13 @@
         width: state.img1Canvas.width,
         height: state.img1Canvas.height,
         thumbBlob: null,
-        thumbBytes,
         meta: {
-          version: 2,
+          version: 4,
+          sourceOriginalSizes: {
+            img1: { width: source1._origWidth || width, height: source1._origHeight || height },
+            img2: source2 ? { width: source2._origWidth || source2.width, height: source2._origHeight || source2.height } : null,
+            imgRefined: sourceRefined ? { width: sourceRefined._origWidth || sourceRefined.width, height: sourceRefined._origHeight || sourceRefined.height } : null,
+          },
           selection1: state.selection1,
           faceIsOne1: state.faceIsOne1,
           matchImg2Density: state.matchImg2Density,
@@ -8220,18 +8214,39 @@
         },
       };
 
+      // Geometry and sample arrays must describe the same revision as the mask snapshots.
+      metaRecord.meta = JSON.parse(JSON.stringify(metaRecord.meta));
+      // Sequential image encoding bounds mobile peak memory; derived images can be rebuilt.
+      const thumbBytes = await Storage.createThumbnailStoredBytes(thumbSrc, 320);
+      const img1Bytes = await loadedToStoredBytesCached(source1);
+      const img2Bytes = source2 ? await loadedToStoredBytesCached(source2) : null;
+      const imgRefinedBytes = sourceRefined ? await loadedToStoredBytesCached(sourceRefined) : null;
+      const finalBytes =
+        finalTarget && savedRevision === pipeline.revision && finalTarget.width === width && finalTarget.height === height &&
+        [state.imgPostCanvas, state.imgDetailsCanvas, state.imgFinalCanvas].includes(finalTarget) && !(silent && isLowMemMobile())
+          ? await (Storage.canvasToStoredBytesCached || Storage.canvasToStoredBytes)(finalTarget, 'image/png', 1, 0)
+          : null;
+      const storedMetaRecord = { ...metaRecord, thumbBytes };
+
       const blobsRecord = {
-        id: state.currentProjectId,
+        id: metaRecord.id,
         img1Bytes,
         img2Bytes,
         imgRefinedBytes,
+        img1OriginalBytes: source1._originalBytes || img1Bytes,
+        img2OriginalBytes: source2 ? source2._originalBytes || img2Bytes : null,
+        imgRefinedOriginalBytes: sourceRefined ? sourceRefined._originalBytes || imgRefinedBytes : null,
         finalBytes,
-        mask1Bytes,
+        mask1Data,
+        customMask2Data,
+        restoreMaskData,
       };
 
-      await Storage.saveProject(metaRecord, blobsRecord);
+      await Storage.saveProject(storedMetaRecord, blobsRecord);
       try {
-        localStorage.setItem(ACTIVE_PROJECT_KEY, state.currentProjectId);
+        if (state.currentProjectId === metaRecord.id) {
+          localStorage.setItem(ACTIVE_PROJECT_KEY, metaRecord.id);
+        }
       } catch (_) {}
       if (!silent) showToast('Projeto salvo no histórico em disco!');
       return true;
@@ -8239,25 +8254,25 @@
       if (!silent) showToast((err && err.message) || 'Erro ao salvar projeto no disco.', true);
       return false;
     } finally {
-      _saveInFlight = false;
-      if (_savePending) {
-        const nextSilent = _savePendingSilent;
-        _savePending = false;
-        _savePendingSilent = true;
-        saveCurrentProjectToDisk(nextSilent).catch(() => {});
-      }
+      Diagnostics.record('project.save', performance.now() - started);
     }
   }
 
   /**
    * Opens a project saved in IndexedDB (supports both iOS-safe ArrayBuffer records and legacy Blobs).
    * @param {string} id
-   * @param {{ autoResume?: boolean, maxStep?: number, safeNotice?: string }} [opts]
+   * @param {{ autoResume?: boolean, maxStep?: number, safeNotice?: string, skipSave?: boolean }} [opts]
    */
   async function openStoredProject(id, opts = {}) {
-    if (!Storage) return false;
+    if (!Storage || _projectOpening) return false;
+    _projectOpening = true;
+    const shell = document.querySelector('.app-shell'), wasInert = shell.inert;
+    shell.inert = true;
     const isAuto = !!opts.autoResume;
     try {
+      clearTimeout(_autoSaveTimer);
+      if (!opts.skipSave && state.img1 && !await saveCurrentProjectToDisk(false)) return false;
+      _projectLoading = true;
       const rec = await Storage.loadProject(id);
       if (!rec || !rec.metaRecord || !rec.blobsRecord) {
         if (isAuto) {
@@ -8300,6 +8315,7 @@
         img1Loaded._diskBytes = img1Entry;
       }
       state.img1 = img1Loaded;
+      attachOriginalBytes(img1Loaded, blobsRecord.img1OriginalBytes, m.sourceOriginalSizes?.img1);
       setStateCanvas('img1Canvas', Ops.sourceToCanvas(img1Loaded.img));
 
       const W = state.img1Canvas.width;
@@ -8310,22 +8326,9 @@
       if (state.selection1 && state.selection1.polygon && state.selection1.polygon.length >= 3) {
         state.rawMask1 = Geo.rasterizePolygonMask(state.selection1.polygon, W, H);
       } else {
-        const maskEntry = blobsRecord.mask1Bytes || blobsRecord.mask1Blob;
-        const maskBlob = Storage.storedToBlob(maskEntry, 'image/png');
-        if (maskBlob && maskBlob.size > 0) {
-          const maskImg = await Ops.loadImageFromBlob(maskBlob, 'mask.png');
-          const mc = Ops.sourceToCanvas(maskImg.img);
-          const mctx = mc.getContext('2d', { willReadFrequently: true });
-          if (mctx) {
-            const md = mctx.getImageData(0, 0, W, H).data;
-            const arr = new Uint8Array(W * H);
-            for (let i = 0; i < arr.length; i++) arr[i] = md[i * 4] >= 128 ? 1 : 0;
-            state.rawMask1 = arr;
-          }
-          Ops.releaseCanvas(mc);
-        } else {
-          state.rawMask1 = null;
-        }
+        state.rawMask1 = await loadStoredMask(
+          blobsRecord.mask1Data, blobsRecord.mask1Bytes || blobsRecord.mask1Blob, W, H
+        );
       }
 
       const img2Entry = blobsRecord.img2Bytes || blobsRecord.img2Blob;
@@ -8336,6 +8339,7 @@
           img2Loaded._diskBytes = img2Entry;
         }
         state.img2 = img2Loaded;
+        attachOriginalBytes(img2Loaded, blobsRecord.img2OriginalBytes, m.sourceOriginalSizes?.img2);
       }
       state.img2Transform = m.img2Transform
         ? { ...m.img2Transform }
@@ -8354,12 +8358,12 @@
         state.customSelection2.polygon.length >= 3
       ) {
         state.customRawMask2 = Geo.rasterizePolygonMask(state.customSelection2.polygon, W, H);
-        const normC = new Uint8Array(W * H);
-        const want = state.customFaceIsOne2 ? 1 : 0;
-        for (let i = 0; i < normC.length; i++) normC[i] = state.customRawMask2[i] === want ? 1 : 0;
-        state.edtCustomOutSq = Geo.computeEDT2DSq(normC, 1, W, H);
-        state.edtCustomInSq = Geo.computeEDT2DSq(normC, 0, W, H);
+      } else {
+        state.customRawMask2 = await loadStoredMask(blobsRecord.customMask2Data, null, W, H);
       }
+      // Distances are derived lazily from the restored mask when an operation needs them.
+      state.restoreOrigMask = await loadStoredMask(blobsRecord.restoreMaskData, null, W, H);
+      state._restoreMaskVersion++;
 
       state.exportCroppedMode = !!m.exportCroppedMode;
       state.refinedTargetMode = m.refinedTargetMode || 'full';
@@ -8376,6 +8380,7 @@
           refLoaded._diskBytes = refEntry;
         }
         state.imgRefined = refLoaded;
+        attachOriginalBytes(refLoaded, blobsRecord.imgRefinedOriginalBytes, m.sourceOriginalSizes?.imgRefined);
       }
 
       if (m.finalMerge) state.finalMerge = { ...state.finalMerge, ...m.finalMerge };
@@ -8406,7 +8411,7 @@
           : savedStep;
       state.activeStep = targetStep;
       recomputeStep1Outputs(targetStep >= 3, true);
-      ensureStepComputed(targetStep);
+      await ensureStepComputedAsync(targetStep);
       if (isLowMemMobile()) pruneMemoryForStep(targetStep);
 
       try {
@@ -8432,6 +8437,9 @@
       }
       showToast((err && err.message) || 'Falha ao reabrir projeto.', true);
       return false;
+    } finally {
+      _projectLoading = _projectOpening = false;
+      shell.inert = wasInert || !!document.querySelector('.modal-backdrop.open');
     }
   }
 
@@ -8536,7 +8544,7 @@
     document.getElementById('btnHistToStudio')?.addEventListener('click', () => setActiveView('studio'));
     document.getElementById('btnHistBackStudio')?.addEventListener('click', () => setActiveView('studio'));
     document.getElementById('btnHistSaveNow')?.addEventListener('click', async () => {
-      ensureStepComputed(state.activeStep);
+      await ensureStepComputedAsync(state.activeStep);
       const ok = await saveCurrentProjectToDisk(false);
       if (ok) renderHistoryView();
     });
@@ -8702,11 +8710,11 @@
             </label>
             <div class="control-row" style="margin-top:4px">
               <div class="control-label">
-                <span>Resolução Máxima no Mobile (Anti-Crash)</span>
+                <span>Resolução de edição no celular</span>
                 <span class="badge cyan">${Number(cfg.mobileMaxEdge) > 0 ? `${cfg.mobileMaxEdge} px` : 'Original'}</span>
               </div>
               <select id="selSetMobileMaxEdge" class="input-select">
-                <option value="1280" ${Number(cfg.mobileMaxEdge) === 1280 ? 'selected' : ''}>1280 px — Ultra Seguro (iPhone)</option>
+                <option value="1280" ${Number(cfg.mobileMaxEdge) === 1280 ? 'selected' : ''}>1280 px — Menos memória</option>
                 <option value="1440" ${Number(cfg.mobileMaxEdge ?? 1440) === 1440 ? 'selected' : ''}>1440 px — Recomendado Mobile</option>
                 <option value="1800" ${Number(cfg.mobileMaxEdge) === 1800 ? 'selected' : ''}>1800 px — Alta definição</option>
                 <option value="2048" ${Number(cfg.mobileMaxEdge) === 2048 ? 'selected' : ''}>2048 px — Máximo Mobile</option>
@@ -8731,16 +8739,16 @@
           <section class="settings-section" id="engineStatusSection" style="grid-column: 1 / -1">
             <div class="settings-section-title">
               <span>⚡ Motor de Performance &amp; PWA Offline</span>
-              <span class="badge emerald">Zero Travamentos</span>
+              <span class="badge emerald">Processamento adaptativo</span>
             </div>
             ${(() => {
               const es = Engine ? Engine.getEngineStatus() : { workerReady: false, webgl2Ready: false, proxyEnabled: false, pwaStatus: 'unavailable' };
               const pwaLabel =
-                es.pwaStatus === 'active'
-                  ? 'Pronto Offline'
+                window.SplitMergeOffline?.getStatus().ready
+                  ? 'Cache verificado'
                   : es.pwaStatus === 'registering'
                   ? 'Instalando Cache...'
-                  : 'Local / Sem SW';
+                  : 'Verifique o cache abaixo';
               return `
                 <div class="engine-status-grid">
                   <div class="engine-pill ${es.workerReady ? 'ok' : 'warn'}">
@@ -8749,11 +8757,11 @@
                   </div>
                   <div class="engine-pill ${es.webgl2Ready ? 'ok' : 'warn'}">
                     <span class="engine-pill-name">WebGL2 GPU Shader (Etapa 5.5)</span>
-                    <span class="engine-pill-val">${es.webgl2Ready ? 'Ativo (Hardware GPU)' : 'Fallback Proxy CPU'}</span>
+                    <span class="engine-pill-val">${es.webgl2Ready ? 'Ativo (WebGL2)' : 'Prévia em CPU'}</span>
                   </div>
                   <div class="engine-pill ok">
                     <span class="engine-pill-name">Proxy Workflow (Arrasto Sliders)</span>
-                    <span class="engine-pill-val">Ativo (~460-640px • 60 FPS)</span>
+                    <span class="engine-pill-val">Resolução ajustada ao tempo de cálculo</span>
                   </div>
                   <div class="engine-pill ${es.pwaStatus === 'active' ? 'ok' : 'warn'}">
                     <span class="engine-pill-name">PWA Offline (App + Modelos IA)</span>
@@ -8857,11 +8865,9 @@
       try {
         if ('caches' in window) {
           const keys = await caches.keys();
-          await Promise.all(keys.map((k) => caches.delete(k)));
+          await Promise.all(keys.filter(k => k.startsWith('sm-studio-') || k.startsWith('sm-mediapipe-')).map((k) => caches.delete(k)));
         }
-        if (navigator.serviceWorker && navigator.serviceWorker.controller) {
-          navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_CACHES' });
-        }
+        await window.SplitMergeOffline?.verify();
         showToast('Cache offline (PWA / IA) limpo!');
       } catch (_) {
         showToast('Não foi possível limpar o cache offline.', true);
@@ -8881,6 +8887,13 @@
   }
 
   function clearActiveProjectMemory() {
+    navigationRevision++;
+    editHistory.clear();
+    Engine?.clearComputeCache?.();
+    clearTimeout(_autoSaveTimer);
+    clearTimeout(_step5CommitTimer);
+    clearTimeout(_step55CommitTimer);
+    clearTimeout(_step6CommitTimer);
     viewport.cancelActiveStroke();
     clearFaceDetectCache();
     clearPropMatchCache();
@@ -8989,10 +9002,13 @@
   }
 
   function syncAllUI() {
+    const renderStarted = performance.now();
     renderStepper();
     renderStageToolbar();
     renderSidebar();
     syncViewportScene();
+    syncEditHistoryButtons();
+    Diagnostics.record('ui.render', performance.now() - renderStarted);
   }
 
   // ===========================================================================
@@ -9010,8 +9026,8 @@
 
   btnResetAll.addEventListener('click', async () => {
     if (state.img1 && !confirm('Salvar o projeto atual no histórico e iniciar um novo?')) return;
-    if (state.img1 && state.appSettings.autoSaveHistory) {
-      await saveCurrentProjectToDisk(true);
+    if (state.img1 && !await saveCurrentProjectToDisk(false)) {
+      return;
     }
     try {
       localStorage.removeItem(ACTIVE_PROJECT_KEY);
@@ -9032,6 +9048,8 @@
    */
   async function loadDemoProject(initialStep = 1, compareMode = false) {
     try {
+      if (state.img1 && !await saveCurrentProjectToDisk(false)) return;
+      clearActiveProjectMemory();
       const demo = await Ops.generateDemoAssets();
       state.currentProjectId = generateProjectId();
       state.currentProjectName = 'Demonstração Studio';
@@ -9099,7 +9117,7 @@
 
       recomputeStep1Outputs(true);
       state.imgRefined = await demo.refinedSample(null);
-      ensureStepComputed(Math.max(4, initialStep));
+      await ensureStepComputedAsync(Math.max(4, initialStep));
 
       viewport.setDocumentSize(W, H, true);
       state.activeStep = initialStep;
@@ -9147,6 +9165,29 @@
   initPropMatchModal();
   initLm3dModal();
   initEyeCalibrateModal();
+  document.getElementById('btnUndoEdit').addEventListener('click', undoCutAction);
+  document.getElementById('btnRedoEdit').addEventListener('click', () => applyEditHistory('redo'));
+  document.addEventListener('keydown', event => {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.defaultPrevented) return;
+    if (event.target instanceof HTMLElement && event.target.closest('input,textarea,select,[contenteditable="true"],.modal-backdrop')) return;
+    if (event.key.toLowerCase() === 'z' || event.key.toLowerCase() === 'y') {
+      event.preventDefault();
+      if (event.shiftKey || event.key.toLowerCase() === 'y') applyEditHistory('redo'); else undoCutAction();
+    }
+  });
+  window.SplitMergeStudioTools.install({
+    state, saveProject: saveCurrentProjectToDisk, openProject: openStoredProject, showToast,
+    refreshDataFolders: initDataFolderControl,
+    memoryBudget: () => (isLowMemMobile() ? 384 : 1024) * 1048576,
+    cancelProcessing: () => {
+      navigationRevision++;
+      clearTimeout(_step5CommitTimer); clearTimeout(_step55CommitTimer); clearTimeout(_step6CommitTimer);
+      Engine?.cancelProcessing?.();
+      _step5DraggingPreview = _step55DraggingPreview = _step6DraggingPreview = false;
+      markDirtyFrom(5);
+      syncViewportScene();
+    },
+  });
 
   (async () => {
     if (
@@ -9199,6 +9240,7 @@
       }
     }
     applyTheme(state.appSettings.theme, false);
+    Engine?.setMemoryBudget?.(Number(state.appSettings.computeBudgetMB || (isLowMemMobile() ? 96 : 192)) * 1048576);
     if (isMobileLayout() && state.appSettings.precisionDefaultMobile) {
       state.precisionCut = true;
     }

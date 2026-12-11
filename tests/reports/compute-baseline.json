@@ -1,0 +1,213 @@
+{
+  "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+  "deviceMemory": 32,
+  "cases": [
+    {
+      "width": 640,
+      "height": 800,
+      "stage": "merge",
+      "runs": [
+        {
+          "elapsedMs": 199.9,
+          "sentBytes": 7168000,
+          "hash": 2154347159
+        },
+        {
+          "elapsedMs": 162.8,
+          "sentBytes": 7168000,
+          "hash": 2154347159
+        },
+        {
+          "elapsedMs": 179.4,
+          "sentBytes": 7168000,
+          "hash": 2154347159
+        }
+      ],
+      "metrics": null
+    },
+    {
+      "width": 640,
+      "height": 800,
+      "stage": "details",
+      "runs": [
+        {
+          "elapsedMs": 63.6,
+          "sentBytes": 5120000,
+          "hash": 2089435991
+        },
+        {
+          "elapsedMs": 47.3,
+          "sentBytes": 5120000,
+          "hash": 2089435991
+        },
+        {
+          "elapsedMs": 74.8,
+          "sentBytes": 5120000,
+          "hash": 2089435991
+        }
+      ],
+      "metrics": null
+    },
+    {
+      "width": 640,
+      "height": 800,
+      "stage": "skin",
+      "runs": [
+        {
+          "elapsedMs": 253.2,
+          "sentBytes": 5120000,
+          "hash": 2818820535
+        },
+        {
+          "elapsedMs": 242.8,
+          "sentBytes": 5120000,
+          "hash": 2818820535
+        },
+        {
+          "elapsedMs": 246.9,
+          "sentBytes": 5120000,
+          "hash": 2818820535
+        }
+      ],
+      "metrics": null
+    },
+    {
+      "width": 1280,
+      "height": 1600,
+      "stage": "merge",
+      "runs": [
+        {
+          "elapsedMs": 532.1,
+          "sentBytes": 28672000,
+          "hash": 1456859401
+        },
+        {
+          "elapsedMs": 493,
+          "sentBytes": 28672000,
+          "hash": 1456859401
+        },
+        {
+          "elapsedMs": 491.2,
+          "sentBytes": 28672000,
+          "hash": 1456859401
+        }
+      ],
+      "metrics": null
+    },
+    {
+      "width": 1280,
+      "height": 1600,
+      "stage": "details",
+      "runs": [
+        {
+          "elapsedMs": 181.8,
+          "sentBytes": 20480000,
+          "hash": 3130922510
+        },
+        {
+          "elapsedMs": 149.9,
+          "sentBytes": 20480000,
+          "hash": 3130922510
+        },
+        {
+          "elapsedMs": 148.9,
+          "sentBytes": 20480000,
+          "hash": 3130922510
+        }
+      ],
+      "metrics": null
+    },
+    {
+      "width": 1280,
+      "height": 1600,
+      "stage": "skin",
+      "runs": [
+        {
+          "elapsedMs": 776.2,
+          "sentBytes": 20480000,
+          "hash": 2044952237
+        },
+        {
+          "elapsedMs": 817.3,
+          "sentBytes": 20480000,
+          "hash": 2044952237
+        },
+        {
+          "elapsedMs": 773.4,
+          "sentBytes": 20480000,
+          "hash": 2044952237
+        }
+      ],
+      "metrics": null
+    },
+    {
+      "width": 1920,
+      "height": 2400,
+      "stage": "merge",
+      "runs": [
+        {
+          "elapsedMs": 1094.3,
+          "sentBytes": 64512000,
+          "hash": 1114860926
+        },
+        {
+          "elapsedMs": 1079.8,
+          "sentBytes": 64512000,
+          "hash": 1114860926
+        },
+        {
+          "elapsedMs": 1058.9,
+          "sentBytes": 64512000,
+          "hash": 1114860926
+        }
+      ],
+      "metrics": null
+    },
+    {
+      "width": 1920,
+      "height": 2400,
+      "stage": "details",
+      "runs": [
+        {
+          "elapsedMs": 358.2,
+          "sentBytes": 46080000,
+          "hash": 3001044025
+        },
+        {
+          "elapsedMs": 378.9,
+          "sentBytes": 46080000,
+          "hash": 3001044025
+        },
+        {
+          "elapsedMs": 324.3,
+          "sentBytes": 46080000,
+          "hash": 3001044025
+        }
+      ],
+      "metrics": null
+    },
+    {
+      "width": 1920,
+      "height": 2400,
+      "stage": "skin",
+      "runs": [
+        {
+          "elapsedMs": 1605.6,
+          "sentBytes": 46080000,
+          "hash": 3204701334
+        },
+        {
+          "elapsedMs": 1661.3,
+          "sentBytes": 46080000,
+          "hash": 3204701334
+        },
+        {
+          "elapsedMs": 1582.2,
+          "sentBytes": 46080000,
+          "hash": 3204701334
+        }
+      ],
+      "metrics": null
+    }
+  ]
+}

@@ -371,7 +371,9 @@
 
     if (manualPoints && manualPoints.length > 0) {
       const patchR = 4;
+      const sampled = new Set();
       for (const pt of manualPoints) {
+        if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
         const cx = Math.round(pt.x);
         const cy = Math.round(pt.y);
         for (let dy = -patchR; dy <= patchR; dy++) {
@@ -381,7 +383,9 @@
             const x = cx + dx;
             if (x < 0 || x >= W) continue;
             const idx = y * W + x;
-            if (rgba[idx * 4 + 3] < 128) continue;
+            // A face sample must not collect body pixels across a narrow boundary (or vice versa).
+            if (regionMask[idx] !== 1 || rgba[idx * 4 + 3] < 128 || sampled.has(idx)) continue;
+            sampled.add(idx);
             if (sampleLen < MAX_SAMPLES) {
               rawIndices[sampleLen] = idx;
               rawWeights[sampleLen] = 1.0;
@@ -611,7 +615,9 @@
       const y0 = y * W;
       const yp1 = Math.min(H - 1, y + 1) * W, yp2 = Math.min(H - 1, y + 2) * W;
       for (let x = 0; x < W; x++) {
-        if (targetMask[y0 + x] !== 1) {
+        // Feathering must not reintroduce a correction into an explicitly excluded
+        // eye, tooth or dark hair pixel from neighbouring skin weights.
+        if (targetMask[y0 + x] !== 1 || (protectFeatures && mask[y0 + x] === 0)) {
           mask[y0 + x] = 0;
         } else {
           mask[y0 + x] = Math.round(
@@ -921,59 +927,46 @@
       return origRgbaCache;
     };
 
-    // Visible body mask in final image (mergeFaceMask === 0)
-    const bodyRegionMask = new Uint8Array(n);
-    for (let i = 0; i < n; i++) {
-      bodyRegionMask[i] = mergeFaceMask[i] === 0 ? 1 : 0;
-    }
-
-    const faceDist = extractSkinDistribution(rgba, mergeFaceMask, faceSamples, W, H);
-    // Extract Body skin from visible body first; if outfit hides body skin below collar (few pixels) and no manual samples,
-    // use full original body+neck from imagem1 (origFaceMask1 === 0) so neck skin is always captured!
-    let bodyDist = extractSkinDistribution(rgba, bodyRegionMask, bodySamples, W, H);
-    if ((!bodySamples || bodySamples.length === 0) && bodyDist.count < 120) {
-      const origBodyFullMask = new Uint8Array(n);
-      for (let i = 0; i < n; i++) {
-        origBodyFullMask[i] = origFaceMask1 ? (origFaceMask1[i] === 0 ? 1 : 0) : bodyRegionMask[i];
+    // Reuse selection statistics and weights when only the grade changes. The Worker
+    // owns this bounded cache and keys it by source/mask revisions, samples and selectivity.
+    const analysisCache = params.analysisCache || null;
+    let faceDist, bodyDist, faceSkinWeights, bodySkinWeights;
+    if (analysisCache && analysisCache.ready) {
+      faceDist = { ...analysisCache.faceDist, rgbaBuf: rgba };
+      bodyDist = { ...analysisCache.bodyDist,
+        rgbaBuf: analysisCache.bodyUsesOriginal ? getOrigRgba() : rgba };
+      faceSkinWeights = analysisCache.faceSkinWeights;
+      bodySkinWeights = analysisCache.bodySkinWeights;
+    } else {
+      const bodyRegionMask = new Uint8Array(n);
+      for (let i = 0; i < n; i++) bodyRegionMask[i] = mergeFaceMask[i] === 0 ? 1 : 0;
+      faceDist = extractSkinDistribution(rgba, mergeFaceMask, faceSamples, W, H);
+      bodyDist = extractSkinDistribution(rgba, bodyRegionMask, bodySamples, W, H);
+      if ((!bodySamples || bodySamples.length === 0) && bodyDist.count < 120) {
+        const origBodyFullMask = new Uint8Array(n);
+        for (let i = 0; i < n; i++) origBodyFullMask[i] = origFaceMask1 ? (origFaceMask1[i] === 0 ? 1 : 0) : bodyRegionMask[i];
+        const fallbackBody = extractSkinDistribution(getOrigRgba(), origBodyFullMask, [], W, H);
+        if (fallbackBody.count > bodyDist.count) bodyDist = fallbackBody;
       }
-      const fallbackBody = extractSkinDistribution(getOrigRgba(), origBodyFullMask, [], W, H);
-      if (fallbackBody.count > bodyDist.count) {
-        bodyDist = fallbackBody;
+      const scratchFeather = new Uint8Array(n);
+      faceSkinWeights = faceDist.valid ? buildSelectiveSkinMask(rgba, mergeFaceMask, faceDist,
+        options.maskSelectivity, options.protectFeatures, W, H, scratchFeather) : new Uint8Array(n);
+      bodySkinWeights = bodyDist.valid ? buildSelectiveSkinMask(rgba, bodyRegionMask, bodyDist,
+        options.maskSelectivity, options.protectFeatures, W, H, scratchFeather) : new Uint8Array(n);
+      if (analysisCache) {
+        // Do not retain a mutable output RGBA array through the sampled distributions.
+        analysisCache.faceDist = { ...faceDist, rgbaBuf: null };
+        analysisCache.bodyDist = { ...bodyDist, rgbaBuf: null };
+        analysisCache.bodyUsesOriginal = bodyDist.rgbaBuf !== rgba;
+        analysisCache.faceSkinWeights = faceSkinWeights;
+        analysisCache.bodySkinWeights = bodySkinWeights;
+        analysisCache.byteLength = faceSkinWeights.byteLength + bodySkinWeights.byteLength +
+          (faceDist.indices?.buffer.byteLength || 0) + (bodyDist.indices?.buffer.byteLength || 0) +
+          (faceDist.weights?.buffer.byteLength || 0) + (bodyDist.weights?.buffer.byteLength || 0) + 8192;
+        analysisCache.ready = true;
       }
     }
-
-    const deltaEBefore =
-      faceDist.valid && bodyDist.valid
-        ? computeDeltaE2000(faceDist.meanRgb, bodyDist.meanRgb)
-        : 0;
-
-    // Build compact Uint8Array selective skin weights reusing one feather scratch buffer
-    const scratchFeather = new Uint8Array(n);
-    const faceSkinWeights = faceDist.valid
-      ? buildSelectiveSkinMask(
-          rgba,
-          mergeFaceMask,
-          faceDist,
-          options.maskSelectivity,
-          options.protectFeatures,
-          W,
-          H,
-          scratchFeather
-        )
-      : new Uint8Array(n);
-
-    const bodySkinWeights = bodyDist.valid
-      ? buildSelectiveSkinMask(
-          rgba,
-          bodyRegionMask,
-          bodyDist,
-          options.maskSelectivity,
-          options.protectFeatures,
-          W,
-          H,
-          scratchFeather
-        )
-      : new Uint8Array(n);
+    const deltaEBefore = faceDist.valid && bodyDist.valid ? computeDeltaE2000(faceDist.meanRgb, bodyDist.meanRgb) : 0;
 
     // Render informative Skin Detection Heatmap ONLY when requested
     if (maskCtx) {
@@ -1566,6 +1559,7 @@
 
   global.SplitMergeSkinPost = {
     applySkinPostProcess,
+    extractSkinDistribution,
     harmonizeBorderSkinOklab,
     computeDeltaE2000,
     symEigen3x3,
