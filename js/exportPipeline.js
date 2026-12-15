@@ -20,7 +20,7 @@
   function capture(state) {
     const keys = ['img2Transform', 'refinedTransform', 'finalMerge', 'detailPolish', 'skinPost', 'skinSamplesFace', 'skinSamplesBody',
       'selection1', 'faceIsOne1', 'mergeRegionMode', 'expandPx', 'customSelection2', 'customFaceIsOne2', 'customExtraExpandPx',
-      'refinedTargetMode', 'matchImg2Density'];
+      'refinedTargetMode', 'matchImg2Density', 'skinTransition'];
     const result = Object.fromEntries(keys.map(key => [key, JSON.parse(JSON.stringify(state[key]))]));
     for (const key of ['img1', 'img2', 'imgRefined']) result[key] = state[key];
     for (const key of ['faceMask1', 'customRawMask2', 'restoreOrigMask']) result[key] = state[key]?.slice() || null;
@@ -79,7 +79,13 @@
         const density = Ops.matchCanvasPixelDensity(aligned, orig, faceMask);
         if (density.canvas !== aligned) { release(aligned); aligned = own(density.canvas); }
       }
-      const composed = own(Ops.uniteByComplementaryMask(aligned, orig, faceMask)); release(aligned);
+      // With a positive expansion the refined image replaces every corrected
+      // face pixel. A smaller/custom return can leave part of that band visible.
+      const mayKeepFacePixels = snapshot.mergeRegionMode === 'custom' || snapshot.expandPx < 0;
+      const composed = own(mayKeepFacePixels
+        ? global.SplitMergeSkinTransition.compose(aligned, orig, faceMask, null, snapshot.skinTransition)
+        : Ops.uniteByComplementaryMask(aligned, orig, faceMask));
+      release(aligned);
       let regionBase = faceMask;
       let radius = snapshot.expandPx * scale;
       if (snapshot.mergeRegionMode === 'custom') {

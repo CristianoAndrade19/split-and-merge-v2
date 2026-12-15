@@ -1,5 +1,5 @@
 {
-    "version":  "4.1.0",
+    "version":  "4.1.1",
     "algorithm":  "SHA-256",
     "assets":  [
                    {
@@ -14,8 +14,8 @@
                    },
                    {
                        "path":  "assets/vendor/manifest.json",
-                       "bytes":  2953,
-                       "sha256":  "afae28fe51f2f350da0d2024ed7bb693fbd901b2dc7efd2b0a1116a2864d7b8e"
+                       "bytes":  2892,
+                       "sha256":  "6c37c094275b8f42b091d8d726679b2bb250c7788c02de1600c96130291627a0"
                    },
                    {
                        "path":  "assets/vendor/mediapipe-0.10.18/vision_bundle.mjs",
@@ -59,13 +59,13 @@
                    },
                    {
                        "path":  "css/styles.css",
-                       "bytes":  55273,
-                       "sha256":  "bc67c568622d42923815abab952d57e2b01181d4fea49933427a929eab8cbbef"
+                       "bytes":  52653,
+                       "sha256":  "6590ea3862f33a14428b254408f3db8f3fc8ed2766641f7908dd6f3af6789d11"
                    },
                    {
                        "path":  "index.html",
-                       "bytes":  23602,
-                       "sha256":  "c53dfafe14e3ab25eb007c9b10e559e1717e5765b616738a2591b6d03a86e620"
+                       "bytes":  23655,
+                       "sha256":  "8836fa2d4f31e2e7140d74518b89953f653ca119d9bc0e597a50158628d4c982"
                    },
                    {
                        "path":  "js/accessibility.js",
@@ -74,13 +74,13 @@
                    },
                    {
                        "path":  "js/app.js",
-                       "bytes":  379263,
-                       "sha256":  "f3876cf7a764a0b35a6cd9291ea046c852efa28a3768b12ff71d03f410df5137"
+                       "bytes":  371867,
+                       "sha256":  "da846fd0a76b8abf2c3a3bab490805d50d0ceb8d3b3ecf4a18c6291203d5e0a3"
                    },
                    {
                        "path":  "js/computeWorker.js",
-                       "bytes":  10837,
-                       "sha256":  "9b85e73d7703c2d5754a48142c238931a253a184524626a3dd3d0475e40ffc41"
+                       "bytes":  10611,
+                       "sha256":  "4a5d4a85ee5223f3af2755d5cc11c73fdc629b838049ca91c586aa71b80df175"
                    },
                    {
                        "path":  "js/desktopBridge.js",
@@ -104,18 +104,18 @@
                    },
                    {
                        "path":  "js/engineBridge.js",
-                       "bytes":  31352,
-                       "sha256":  "0e8c0f26d3a9d51505e81b5ccef1882380debd6b1188d1733abc236cf6aa084b"
+                       "bytes":  30579,
+                       "sha256":  "10c498fe7d5f537866443dbe3a3dc995915368b4008cee3976ece69885f242b4"
                    },
                    {
                        "path":  "js/exportPipeline.js",
-                       "bytes":  10628,
-                       "sha256":  "4d0958b2255f531d4d95f25a1b2e82e1d1d30713d7f280dcad66ee635fddc1fc"
+                       "bytes":  11042,
+                       "sha256":  "0bc71f598301988595c96cac2cea682364123f812df8c9e6afbd6a176d09a884"
                    },
                    {
                        "path":  "js/faceSegmenter.js",
-                       "bytes":  75169,
-                       "sha256":  "f4f04971c25db1f12f41bf00523e30945331cecd7a0c2a58446f993e4256138a"
+                       "bytes":  73101,
+                       "sha256":  "a249e971508f69a421f948dfa44dd04bcfc8431ea7013add2306ca0d7305e29b"
                    },
                    {
                        "path":  "js/faceWorker.js",
@@ -129,38 +129,43 @@
                    },
                    {
                        "path":  "js/imageOps.js",
-                       "bytes":  63948,
-                       "sha256":  "091c6914f8dc9f6ed68ea6256d41a3f8359c2e61c47d4b8af05a9a4bcdbbde43"
+                       "bytes":  64142,
+                       "sha256":  "e1d1d65ca51d46c1d52127cfee6d8fc6ac0b68481269d590576e439ac7f6a5b0"
                    },
                    {
                        "path":  "js/offline.js",
                        "bytes":  8699,
-                       "sha256":  "c8141d8df8545dd38334b66f24e84b7e46ad1c86abedfb778cfdac2078624a1c"
+                       "sha256":  "d452e74dc97d35396e7ee7ba73bf4276dadbd6548f2c449652030b5309ff923a"
                    },
                    {
                        "path":  "js/projectArchive.js",
-                       "bytes":  12018,
-                       "sha256":  "58463c275753c9c2f3f32bcd118d47e3d6a5bff702b57d4059536b5b14291f2e"
+                       "bytes":  12202,
+                       "sha256":  "f6d694cea594d0d7deee4db8ee49f97b359dece449cd2bfee762b087e0b67418"
                    },
                    {
                        "path":  "js/projectState.js",
-                       "bytes":  9191,
-                       "sha256":  "92d706212cb1e574a2fd84d729c52901652cf362de9fc11a5c3c3a22d383e57f"
+                       "bytes":  8963,
+                       "sha256":  "a1901600b9e52ec21fb81789dfc07dfe3d99eaa3c72dd5690ee430e3e694c39e"
                    },
                    {
                        "path":  "js/prompts.js",
-                       "bytes":  21707,
-                       "sha256":  "e4d3978ce8b7c8293d2e37d008d16176db687b945f5d654e96f8132a28d75ffe"
+                       "bytes":  21697,
+                       "sha256":  "6950e3e9cfb64f00af6f82a2b8313fc684463262d7ed6cc2a31a2453c75ede05"
                    },
                    {
                        "path":  "js/seamMerge.js",
-                       "bytes":  40548,
-                       "sha256":  "abec959656d4664d1ea91f0466f07c287e32676c2dbc312b99c9e717425e7812"
+                       "bytes":  39444,
+                       "sha256":  "2fa9ed659de4255a092402c8b700816771d2432ae75a0770b0e8e31528786e80"
                    },
                    {
                        "path":  "js/skinMatch.js",
-                       "bytes":  58633,
-                       "sha256":  "e4da2fc84c5e888b385d8f86de9819de1bc74627e0a44363be6f78c9e8d16c28"
+                       "bytes":  57106,
+                       "sha256":  "0d2109043197e58475f701af340f32fca51232dcafdb96c0fcf70d57ebfc6fae"
+                   },
+                   {
+                       "path":  "js/skinTransition.js",
+                       "bytes":  9621,
+                       "sha256":  "95c0c7d379eec590b83d0115a56caec3602a168c4eeb03273b9f58ef348c2a52"
                    },
                    {
                        "path":  "js/storage.js",
@@ -194,18 +199,18 @@
                    },
                    {
                        "path":  "prompt_original_hair.txt",
-                       "bytes":  10635,
-                       "sha256":  "fde68e72d4fc747eea43069654145265ee8442deb642a8636b14eef539c0f496"
+                       "bytes":  10467,
+                       "sha256":  "de0a9910091444e15865fbe74e1ad3175284374b47115204f361e758273075b5"
                    },
                    {
                        "path":  "prompt_reference_hair.txt",
-                       "bytes":  10840,
-                       "sha256":  "668f239ec081345e3ba244cfeff97b34383cc7c3781d2adcc0a79b67f9129911"
+                       "bytes":  10676,
+                       "sha256":  "8b339e0e335c6017ca904c15d15babd361692dfedfe6942bc7a84b2fea174a76"
                    },
                    {
                        "path":  "sw.js",
-                       "bytes":  3900,
-                       "sha256":  "da85668e3e41d5f759595599c13d6560f85adf863c8f6a05856c3bbd13bc080e"
+                       "bytes":  3899,
+                       "sha256":  "c718084cd7f307df7e8cad5d68c068ef4f002b1941104c72769ae452f0d8b1af"
                    }
                ]
 }

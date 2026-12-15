@@ -25,6 +25,17 @@ test('binary archive round trip preserves metadata, all soft mask values and ori
   assert.ok(file.size < 3000, 'no base64 expansion or RGBA mask allocation');
 });
 
+test('stage 3 transition widths survive project export and unknown modes are rejected', async () => {
+  const record = base();
+  for (const mode of ['auto', 'narrow', 'wide', 'off']) {
+    record.metaRecord.meta.skinTransition = mode;
+    const decoded = await Archive.decode(await Archive.encode(record));
+    assert.equal(decoded.metaRecord.meta.skinTransition, mode);
+  }
+  record.metaRecord.meta.skinTransition = 'invalid';
+  await assert.rejects(Archive.encode(record), /transição de pele/);
+});
+
 test('legacy Blob payloads and shared buffers round trip', async () => {
   const record = base();
   record.metaRecord.meta.version = 2;

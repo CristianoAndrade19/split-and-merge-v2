@@ -18,8 +18,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Estudio local para corte, fusao Corpo + Face com IA e igualacao perceptual de tom de pele.")]
 [assembly: AssemblyCompany("Split & Merge Studio")]
 [assembly: AssemblyProduct("Split & Merge Studio")]
-[assembly: AssemblyVersion("4.1.0.0")]
-[assembly: AssemblyFileVersion("4.1.0.0")]
+[assembly: AssemblyVersion("4.1.1.0")]
+[assembly: AssemblyFileVersion("4.1.1.0")]
 
 namespace SplitAndMergeLauncher
 {
@@ -253,7 +253,7 @@ namespace SplitAndMergeLauncher
                     {
                         Dictionary<string, object> info = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(reader.ReadToEnd());
                         return info.ContainsKey("desktop") && info["desktop"] is bool && (bool)info["desktop"] &&
-                            info.ContainsKey("version") && Convert.ToString(info["version"]) == "4.1.0";
+                            info.ContainsKey("version") && Convert.ToString(info["version"]) == "4.1.1";
                     }
                 }
             }
@@ -432,7 +432,7 @@ namespace SplitAndMergeLauncher
                     // Lifecycle & control API endpoints
                     if (string.Equals(path, "/api/ping", StringComparison.OrdinalIgnoreCase))
                     {
-                        WriteResponse(stream, "200 OK", "application/json; charset=utf-8", Encoding.UTF8.GetBytes("{\"ok\":true,\"desktop\":true,\"version\":\"4.1.0\"}"));
+                        WriteResponse(stream, "200 OK", "application/json; charset=utf-8", Encoding.UTF8.GetBytes("{\"ok\":true,\"desktop\":true,\"version\":\"4.1.1\"}"));
                         return;
                     }
                     if (string.Equals(path, "/api/pairing-status", StringComparison.OrdinalIgnoreCase))
@@ -449,7 +449,7 @@ namespace SplitAndMergeLauncher
                     {
                         long cachedBytes = 0;
                         foreach (ResourceEntry asset in _routes.Values) if (asset.Data != null) cachedBytes += asset.Data.Length;
-                        string details = new JavaScriptSerializer().Serialize(new { version = "4.1.0", port = _port,
+                        string details = new JavaScriptSerializer().Serialize(new { version = "4.1.1", port = _port,
                             assets = _routes.Count, cachedAssetBytes = cachedBytes, modelDelivery = "streamed", runtime = Environment.Version.ToString() });
                         WriteResponse(stream, "200 OK", "application/json; charset=utf-8", Encoding.UTF8.GetBytes(details));
                         return;

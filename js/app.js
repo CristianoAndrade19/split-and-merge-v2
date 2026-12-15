@@ -8,6 +8,7 @@
   const Ops = window.SplitMergeImageOps;
   const Seam = window.SplitMergeSeam;
   const SkinPost = window.SplitMergeSkinPost;
+  const SkinTransition = window.SplitMergeSkinTransition;
   const DetailPolish = window.SplitMergeDetailPolish;
   const Prompts = window.SplitMergePrompts;
   const Storage = window.SplitMergeStorage;
@@ -30,7 +31,7 @@
     { id: 'obsidian-mono', name: 'Preto + Prata', sub: 'Minimalista Puro', accent: '#f4f4f5', accent2: '#a1a1aa', themeColor: '#000000' },
   ];
 
-  const APP_VERSION = 'v4.1.0';
+  const APP_VERSION = 'v4.1.1';
   const ACTIVE_PROJECT_KEY = 'sm_active_project_id';
   const RESUME_GUARD_KEY = 'sm_resume_guard';
 
@@ -726,7 +727,7 @@
       }
       const needStep2 =
         dirtySteps[2] ||
-        (!!state.img2 && (!state.img2AlignedCanvas || (!!state.faceMask1 && !state.face2Canvas)));
+        (!!state.img2 && (!state.img2AlignedCanvas || (targetStep === 2 && !!state.faceMask1 && !state.face2Canvas)));
       const needStep3ForTarget =
         targetStep >= 3 &&
         (dirtySteps[3] ||
@@ -740,7 +741,7 @@
               (targetStep === 4 && !state.imgRefined && !state.faceImprecisaCanvas))));
 
       if (needStep2 && (targetStep === 2 || needStep3ForTarget)) {
-        recomputeStep2Outputs(dirtySteps[2]);
+        recomputeStep2Outputs(dirtySteps[2], true, targetStep === 2);
       } else if (needStep2 && targetStep > 2 && !needStep3ForTarget) {
         dirtySteps[2] = true;
       }
@@ -759,12 +760,6 @@
             (targetStep === 4 && !state.imgRefined && !state.faceImprecisaCanvas)));
 
       if (needStep3) {
-        if (!state.corpo1Canvas && state.faceMask1) {
-          setStateCanvas('corpo1Canvas', Ops.isolateByMask(state.img1Canvas, state.faceMask1, 0));
-        }
-        if (!state.face2Canvas && state.img2 && state.faceMask1) {
-          recomputeStep2Outputs(false);
-        }
         if (state.mergeRegionMode === 'custom' && state.customRawMask2) {
           ensureCustomEdt();
         } else {
@@ -925,7 +920,7 @@
    * Recomputes normalized/padded imagem2, optional pixel-density match to imagem1,
    * and isolates its Face using the SAME selection & role from imagem1.
    */
-  function recomputeStep2Outputs(markDownstream = true, applyDensity = true) {
+  function recomputeStep2Outputs(markDownstream = true, applyDensity = true, isolateFace = true) {
     dirtySteps[2] = false;
     if (!state.img1Canvas || !state.img2) {
       setStateCanvas('img2AlignedCanvas', null);
@@ -970,7 +965,7 @@
     setStateCanvas('img2AlignedCanvas', canvas);
     state.img2Placement = placement;
 
-    if (state.faceMask1) {
+    if (isolateFace && state.faceMask1) {
       setStateCanvas('face2Canvas', Ops.isolateByMask(canvas, state.faceMask1, 1));
     } else {
       setStateCanvas('face2Canvas', null);
@@ -1006,22 +1001,23 @@
     const H = state.img1Canvas.height;
 
     if (rebuildMergeBase || !state.imgMergeCanvas) {
-      if (!state.corpo1Canvas) {
-        setStateCanvas('corpo1Canvas', Ops.isolateByMask(state.img1Canvas, state.faceMask1, 0));
+      if (!state.img2AlignedCanvas) {
+        recomputeStep2Outputs(false, true, false);
       }
-      if (!state.face2Canvas) {
-        recomputeStep2Outputs(false, true);
-      }
-      if (!state.corpo1Canvas || !state.face2Canvas) {
+      if (!state.img2AlignedCanvas) {
         setStateCanvas('imgMergeCanvas', null);
         state.mergeFaceMask = null;
         if (markDownstream) markDirtyFrom(4);
         return;
       }
-      setStateCanvas(
-        'imgMergeCanvas',
-        Ops.uniteByComplementaryMask(state.face2Canvas, state.corpo1Canvas, state.faceMask1)
-      );
+      // The original cut is where the photos meet. Expansion and a custom
+      // lasso only define which part of that composition leaves the editor.
+      if (state.skinTransition !== 'off' && !state.edtFace1InSq) {
+        state.edtFace1InSq = Geo.computeEDT2DSq(state.faceMask1, 0, W, H);
+      }
+      setStateCanvas('imgMergeCanvas', Diagnostics.measure('step3.compose', () =>
+        SkinTransition.compose(state.img2AlignedCanvas, state.img1Canvas, state.faceMask1, state.edtFace1InSq, state.skinTransition)
+      ));
     }
 
     /** @type {Uint8Array | null} */
@@ -3006,7 +3002,9 @@
         rs.emptyHintSub = 'A imagemMerge unirá automaticamente o Corpo (imagem1) + Face (imagem2)';
       } else {
         const isBrush3 = state.step3Tool === 'brush-add' || state.step3Tool === 'brush-erase';
-        if (state.mergeRegionMode === 'custom' && isBrush3) {
+        if (state.step3View !== 'split') {
+          viewport.mode = 'pan';
+        } else if (state.mergeRegionMode === 'custom' && isBrush3) {
           viewport.mode = 'brush';
           viewport.setBrushOptions({
             radiusPx: state.maskBrushSize,
@@ -3026,8 +3024,8 @@
           rs.maskOverlayCanvas = state.mergeOverlayCanvas;
         }
 
-        if (state.showGuides) {
-          // Always show original seam in dashed pink so user sees the "bordas imprecisas" inside the expanded zone!
+        if (state.showGuides && state.step3View === 'split') {
+          // Keep the isolated export preview free of the dashed source seam.
           if (state.selection1) {
             rs.guideCutPath = state.selection1.cutPath;
             rs.guideIsLasso = state.selection1.type === 'lasso';
@@ -3035,7 +3033,7 @@
           if (state.exportCroppedMode && state.mergeFaceBox) {
             rs.targetSubBox = state.mergeFaceBox;
           }
-          if (state.step3View === 'split' && state.mergeFaceMask) {
+          if (state.mergeFaceMask) {
             if (state.mergeFaceCentroid.count > 0) {
               rs.badges.push({
                 x: state.mergeFaceCentroid.x,
@@ -3056,7 +3054,9 @@
         }
       }
       stageHintText.textContent =
-        state.mergeRegionMode === 'expand'
+        state.step3View !== 'split'
+          ? 'Prévia sem guias. Use o zoom para conferir a transição. Volte a União + Seleção para editar o corte.'
+          : state.mergeRegionMode === 'expand'
           ? 'Etapa 3: Ajuste a expansão automática para cobrir a junção tracejada (bordas imprecisas) ou mude para Novo Corte/Laço.'
           : 'Etapa 3 (Novo Corte/Laço): Segure o mouse para cortar tocando 2 bordas ou fechar um laço ao redor da face + bordas imprecisas.';
     } else if (state.activeStep === 4) {
@@ -3530,6 +3530,7 @@
       if (state.mergeRegionMode === 'custom') {
         addPill('✂ Desenhar Corte/Laço', state.step3Tool === 'cut', () => {
           state.step3Tool = 'cut';
+          state.step3View = 'split';
           syncViewportScene();
           renderStageToolbar();
           renderSidebar();
@@ -3569,11 +3570,11 @@
         syncViewportScene();
         renderStageToolbar();
       });
-      addPill('Face + Bordas Imprecisas', state.step3View === 'face-imp', () => {
+      addPill('Ver recorte sem guias', state.step3View === 'face-imp', () => {
         state.step3View = 'face-imp';
         syncViewportScene();
         renderStageToolbar();
-      });
+      }, 'pillPreviewCut3');
       addPill('Corpo s/ Bordas', state.step3View === 'body-clean', () => {
         state.step3View = 'body-clean';
         syncViewportScene();
@@ -4510,6 +4511,16 @@
           <div class="card-title">3. imagemMerge — Unir &amp; Bordas</div>
           <span class="badge emerald">Corpo + Face</span>
         </div>
+        <div class="control-row">
+          <label class="control-label" for="selSkinTransition">Transição de pele</label>
+          <select id="selSkinTransition" class="input-select" aria-describedby="skinTransitionHint">
+            <option value="auto" ${state.skinTransition === 'auto' ? 'selected' : ''}>Automática</option>
+            <option value="narrow" ${state.skinTransition === 'narrow' ? 'selected' : ''}>Curta</option>
+            <option value="wide" ${state.skinTransition === 'wide' ? 'selected' : ''}>Ampla</option>
+            <option value="off" ${state.skinTransition === 'off' ? 'selected' : ''}>Desligada — corte exato</option>
+          </select>
+        </div>
+        <p class="help-text" id="skinTransitionHint">Suaviza a mudança de tom junto ao corte usando a pele do corpo como referência. Confira em “Ver recorte sem guias” antes de copiar ou salvar.</p>
         <div class="btn-row">
           <button class="btn btn-sm" style="flex:1" id="copyMergeFull" ${!state.imgMergeCanvas ? 'disabled' : ''}>📋 Copiar imagemMerge</button>
           <button class="btn btn-sm" style="flex:1" id="dlMergeFull" ${!state.imgMergeCanvas ? 'disabled' : ''}>⬇ Salvar PNG</button>
@@ -4592,7 +4603,7 @@
         <div class="piece-grid">
           <div class="piece-card featured">
             <div class="piece-title">
-              <span>Face + Bordas Imp.</span>
+              <span>Face + Bordas</span>
               <span class="badge cyan">Para IA</span>
             </div>
             <div class="piece-thumb-wrap" id="thumbFaceImp"></div>
@@ -4622,10 +4633,20 @@
 
     bindCopyDownload('copyMergeFull', 'dlMergeFull', () => state.imgMergeCanvas, 'imagemMerge.png');
 
+    document.getElementById('selSkinTransition')?.addEventListener('change', event => {
+      state.skinTransition = SkinTransition.modeFor(event.target.value);
+      recomputeStep3Outputs(true);
+      if (isLowMemMobile()) pruneMemoryForStep(3);
+      syncViewportScene();
+      updateSidebarThumbnails();
+      scheduleAutoSaveProject();
+    });
+
     document.getElementById('segModeExpand')?.addEventListener('click', () => {
       state.mergeRegionMode = 'expand';
       recomputeStep3Outputs(false);
       syncAllUI();
+      scheduleAutoSaveProject();
     });
 
     document.getElementById('segModeCustom')?.addEventListener('click', () => {
@@ -4634,6 +4655,7 @@
       state.step3View = 'split';
       recomputeStep3Outputs(false);
       syncAllUI();
+      scheduleAutoSaveProject();
     });
 
     const rngExpand = /** @type {HTMLInputElement | null} */ (document.getElementById('rngExpandPx'));
@@ -4717,7 +4739,10 @@
       syncViewportScene();
       updateSidebarLiveValues();
     });
-    rngCustomExtra?.addEventListener('change', () => updateSidebarThumbnails());
+    rngCustomExtra?.addEventListener('change', () => {
+      updateSidebarThumbnails();
+      scheduleAutoSaveProject();
+    });
 
     const chkCrop = /** @type {HTMLInputElement | null} */ (document.getElementById('chkExportCrop'));
     chkCrop?.addEventListener('change', () => {
@@ -4726,6 +4751,7 @@
       recomputeStep4Outputs();
       syncViewportScene();
       updateSidebarThumbnails();
+      scheduleAutoSaveProject();
     });
 
     bindCopyDownload(
@@ -8193,6 +8219,7 @@
           img2Transform: { ...state.img2Transform },
           img2OnionOpacity: state.img2OnionOpacity,
           mergeRegionMode: state.mergeRegionMode,
+          skinTransition: state.skinTransition,
           expandPx: state.expandPx,
           customSelection2: state.customSelection2,
           customFaceIsOne2: state.customFaceIsOne2,
@@ -8347,6 +8374,7 @@
       state.matchImg2Density = m.matchImg2Density !== undefined ? !!m.matchImg2Density : true;
       state.img2OnionOpacity = m.img2OnionOpacity ?? 0.35;
       state.mergeRegionMode = m.mergeRegionMode || 'expand';
+      state.skinTransition = SkinTransition.modeFor(m.skinTransition);
       state.expandPx = m.expandPx ?? 36;
       state.customSelection2 = m.customSelection2 || null;
       state.customFaceIsOne2 = m.customFaceIsOne2 !== undefined ? !!m.customFaceIsOne2 : true;
@@ -8901,6 +8929,8 @@
     state.activeStep = 1;
     state.step1Tool = 'cut';
     state.step3Tool = 'cut';
+    state.step3View = 'split';
+    state.skinTransition = 'auto';
     state.img1 = null;
     state.img1DensityInfo = null;
     state.img2DensityResult = null;

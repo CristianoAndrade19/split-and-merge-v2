@@ -1,5 +1,5 @@
 // Split & Merge Studio: shell updates plus explicitly verified offline preparation.
-const VERSION = '4.1.0';
+const VERSION = '4.1.1';
 const APP_CACHE = `sm-studio-shell-${VERSION}`;
 const VERIFIED_CACHE = `sm-studio-verified-${VERSION}`;
 const MODEL_CACHE = 'sm-mediapipe-local-0.10.18-models-v1';

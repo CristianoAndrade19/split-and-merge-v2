@@ -84,6 +84,7 @@
     imgMergeCanvas: null,
     /** @type {'expand' | 'custom'} */
     mergeRegionMode: 'expand',
+    skinTransition: 'auto',
     expandPx: 36,
     /** @type {SelectionShape | null} */
     customSelection2: null,

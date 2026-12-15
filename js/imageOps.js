@@ -794,9 +794,10 @@
    * @param {HTMLCanvasElement} canvasForOne
    * @param {HTMLCanvasElement} canvasForZero
    * @param {Uint8Array} mask
+   * @param {(face: Uint8ClampedArray, body: Uint8ClampedArray) => void} [adjustFace] Color pass on canvas readbacks, never on the sources.
    * @returns {HTMLCanvasElement}
    */
-  function uniteByComplementaryMask(canvasForOne, canvasForZero, mask) {
+  function uniteByComplementaryMask(canvasForOne, canvasForZero, mask, adjustFace) {
     const W = canvasForZero.width;
     const H = canvasForZero.height;
     const out = createCanvas(W, H);
@@ -808,6 +809,7 @@
     const d1 = ctx1.getImageData(0, 0, W, H).data;
     const outImg = ctx0.getImageData(0, 0, W, H);
     const dOut = outImg.data;
+    if (adjustFace) adjustFace(d1, dOut);
     const total = W * H;
 
     for (let i = 0; i < total; i++) {

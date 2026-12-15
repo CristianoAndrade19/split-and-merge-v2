@@ -246,7 +246,7 @@ if ($proc.ExitCode -ne 0) {
 
 # Verify the actual binary, including embedded models, before reporting success.
 $compiledAssembly = [System.Reflection.Assembly]::ReflectionOnlyLoadFrom($OutExe)
-if ($compiledAssembly.GetName().Version.ToString() -ne '4.1.0.0') { throw 'Versao inesperada no executavel.' }
+if ($compiledAssembly.GetName().Version.ToString() -ne '4.1.1.0') { throw 'Versao inesperada no executavel.' }
 foreach ($line in $manifestLines) {
   $fields = $line.Split("`t")
   $resourceStream = $compiledAssembly.GetManifestResourceStream($fields[1])

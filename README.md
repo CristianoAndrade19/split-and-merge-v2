@@ -1,8 +1,8 @@
-# Split & Merge Studio — v4.1.0
+# Split & Merge Studio — v4.1.1
 
 Editor local de composição Corpo + Face, com recorte compartilhado, alinhamento, refinamento por IA externa e acabamento de borda, textura e pele. Usa HTML, CSS e JavaScript, sem framework ou bundler. O aplicativo não depende de Node.js ou Python para funcionar; essas ferramentas são usadas nos testes.
 
-A versão 4.1.0 preserva os originais enquanto edita cópias menores, exporta projetos completos e PNG em alta resolução, mantém versões recuperáveis e reutiliza dados de processamento. Os modelos MediaPipe estão incluídos localmente, com versões e integridade verificadas.
+A versão 4.1.1 suaviza a transição de pele já no recorte da etapa 3. O editor preserva os originais enquanto edita cópias menores, exporta projetos completos e PNG em alta resolução, mantém versões recuperáveis e reutiliza dados de processamento. Os modelos MediaPipe estão incluídos localmente, com versões e integridade verificadas.
 
 ## Executar
 
@@ -44,7 +44,7 @@ Sirva a pasta completa em HTTP(S), incluindo `assets/vendor/`. As APIs `/api/*` 
 | --- | --- |
 | **1 — Corpo** | Importação, clipboard e arraste; corte entre bordas, laço, pincel de máscara, rosto isolado e segmentação local. Lupa, suavização e inversão Face/Corpo. |
 | **2 — Face** | Encaixe proporcional com padding transparente; posição, escala, rotação, espelhamento, densidade de textura, sobreposição, A/B e calibração por olhos ou landmarks. |
-| **3 — Bordas** | Composição inicial; expansão/erosão ou região personalizada. Exportação da face com bordas e do corpo complementar em quadro completo ou recorte. |
+| **3 — Bordas** | Transição de pele automática, expansão, erosão ou região personalizada. Exportação da face com bordas e do corpo complementar em quadro completo ou recorte. |
 | **4 — Retorno da IA** | Importação do refinamento externo e alinhamento no quadro ou na região recortada. A detecção automática de enquadramento é uma heurística; confira a posição. |
 | **5 — Fusão** | Corte exato, feather, multiband, Poisson aproximado, LAB, luminância/croma e transição adaptativa; proteção do núcleo facial e comparação. |
 | **5.5 — Detalhes** | Grão, nitidez/foco, iluminação 2D, dominante de cor e pincel de restauração do original. |
@@ -53,6 +53,14 @@ Sirva a pasta completa em HTTP(S), incluindo `assets/vendor/`. As APIs `/api/*` 
 A imagem corporal define o documento. Máscaras complementares orientam o recorte; fusão e harmonização modificam as regiões escolhidas. O ajuste mútuo de pele também pode alterar o lado corporal da borda. Amostras manuais respeitam a região de face/corpo e não contam duas vezes os pixels de áreas sobrepostas. A proteção de traços mantém excluídos os pixels que o seletor identificou com peso zero, mesmo durante a suavização da máscara.
 
 O refinamento generativo é externo: copie o PNG e o prompt para o serviço escolhido e importe o resultado. Os prompts de `js/prompts.js` devem coincidir com `prompt_original_hair.txt` e `prompt_reference_hair.txt`.
+
+### Preparar o recorte para outro aplicativo
+
+1. Na etapa 3, mantenha **Transição de pele → Automática**. Deixe uma margem de corpo além da linha do corte original com a expansão ou o laço.
+2. Clique em **Ver recorte sem guias** e aproxime o pescoço e o colo. Use **Ampla** para distribuir a correção por uma faixa maior ou **Curta** se o corte estiver perto de cabelo, roupa ou acessórios. **Desligada** recupera a união exata. A preferência fica salva no projeto.
+3. Marque **Recorte Focado**. Em **Face + Bordas**, clique em **Salvar** ou **Copiar**. O atalho de cópia na etapa 4 usa o mesmo recorte. Ao trocar a transição após um refinamento externo, exporte novamente e reimporte o novo resultado.
+
+O editor estima a diferença local de luminosidade e cor em Oklab nos dois lados do corte original. Inspirado na [fusão em múltiplas escalas de Burt e Adelson](https://ai.stanford.edu/~kosecka/burt-adelson-spline83.pdf), suaviza a correção em escalas crescentes para preservar a textura. O ajuste diminui em direção ao interior da face, mantendo intactos o lado do corpo, a máscara e a transparência. A estimativa depende das cores locais e pode confundir materiais de cor semelhante ou deixar trechos sem ajuste sob luz muito colorida. Mudar apenas a expansão reaproveita a composição.
 
 ## Resolução de edição e exportação
 
@@ -153,6 +161,8 @@ Os testes não usam seus projetos: os testes de navegador criam perfis temporár
 ```powershell
 node --test .\tests\*.test.js
 python -X utf8 .\tests\browser_regression.py
+python -X utf8 .\tests\skin_transition_browser.py
+python -X utf8 .\tests\skin_transition_browser.py --mobile
 python -X utf8 .\tests\editor_regression.py
 python -X utf8 .\tests\export_regression.py
 python -X utf8 .\tests\compute_regression.py
@@ -170,6 +180,7 @@ Para o executável atualizado, depois do build:
 ```powershell
 python -X utf8 .\tests\test_local_servers.py --exe .\SplitAndMergeStudio.exe
 python -X utf8 .\tests\test_offline_models.py --exe .\SplitAndMergeStudio.exe
+python -X utf8 .\tests\skin_transition_browser.py --exe .\SplitAndMergeStudio.exe
 python -X utf8 .\tests\desktop_regression.py
 ```
 

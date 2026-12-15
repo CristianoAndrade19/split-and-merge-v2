@@ -28,8 +28,8 @@ $assets = @($files | Where-Object { $_ -ne 'assets/app-manifest.json' } | Sort-O
   $file = Get-Item -LiteralPath (Join-Path $Root $_)
   [ordered]@{ path = $_; bytes = $file.Length; sha256 = (Get-AssetSha256 $file.FullName) }
 })
-$manifest = [ordered]@{ version = '4.1.0'; algorithm = 'SHA-256'; assets = $assets }
-$json = ($manifest | ConvertTo-Json -Depth 6) + "`n"
+$manifest = [ordered]@{ version = '4.1.1'; algorithm = 'SHA-256'; assets = $assets }
+$json = ($manifest | ConvertTo-Json -Depth 6).Replace("`r`n", "`n") + "`n"
 $destination = Join-Path $Root 'assets\app-manifest.json'
 if (!(Test-Path -LiteralPath $destination) -or [IO.File]::ReadAllText($destination) -ne $json) {
   [IO.File]::WriteAllText($destination, $json, (New-Object Text.UTF8Encoding($false)))

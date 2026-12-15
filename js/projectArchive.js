@@ -75,6 +75,9 @@
   }
 
   function validateOptions(meta) {
+    if (meta.skinTransition !== undefined && !['auto', 'narrow', 'wide', 'off'].includes(meta.skinTransition)) {
+      throw new Error('Modo de transição de pele inválido.');
+    }
     const ranges = {
       scale: [0.001, 100], rotation: [-36000, 36000], x: [-10000000, 10000000], y: [-10000000, 10000000],
       expandPx: [-8192, 8192], customExtraExpandPx: [-8192, 8192], radiusPx: [0, 8192], featherPx: [0, 8192],

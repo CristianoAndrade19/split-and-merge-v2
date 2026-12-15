@@ -1,2 +1,15 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# The offline manifest verifies the exact bytes served on every platform.
+/index.html text eol=lf
+/sw.js text eol=lf
+/manifest.webmanifest text eol=lf
+/prompt_*.txt text eol=lf
+/js/**/*.js text eol=lf
+/css/**/*.css text eol=lf
+/assets/**/*.json text eol=lf
+/assets/**/*.js text eol=lf
+/assets/**/*.mjs text eol=lf
+/assets/**/*.svg text eol=lf
+/assets/**/*.txt text eol=lf

@@ -2,7 +2,7 @@
 (function (global) {
   'use strict';
 
-  const VERSION = '4.1.0';
+  const VERSION = '4.1.1';
   const CACHE_NAME = `sm-studio-verified-${VERSION}`;
   const MANIFEST_PATH = './assets/app-manifest.json';
   const listeners = new Set();

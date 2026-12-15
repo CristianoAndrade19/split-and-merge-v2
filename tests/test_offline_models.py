@@ -72,7 +72,7 @@ def run(browser):
     assert ready['completed'] == ready['total'] and ready['total'] > 30
     print('PASS: every shell/model asset verified and cached', ready['total'], flush=True)
     # Prove corrupt cached resources invalidate ready, then a new preparation repairs them.
-    corrupted = browser.evaluate("""(async()=>{const c=await caches.open('sm-studio-verified-4.1.0');
+    corrupted = browser.evaluate("""(async()=>{const c=await caches.open('sm-studio-verified-4.1.1');
       await c.put(new URL('./js/geometry.js',document.baseURI),new Response('broken'));
       return SplitMergeOffline.verify()})()""")
     assert not corrupted['ready'] and corrupted['state'] == 'error'

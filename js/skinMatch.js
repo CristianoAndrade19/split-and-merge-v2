@@ -1558,6 +1558,8 @@
   }
 
   global.SplitMergeSkinPost = {
+    rgbToOklabInto,
+    oklabToRgbTuple,
     applySkinPostProcess,
     extractSkinDistribution,
     harmonizeBorderSkinOklab,
